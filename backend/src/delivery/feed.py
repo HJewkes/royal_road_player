@@ -17,9 +17,11 @@ from email.utils import format_datetime
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
-# exports/<Series Title> - Book <n>/... - Chapter <c>.mp3
+# exports/<Series Title> - Book <n>/... - Chapter <c>[ [<variant>]].mp3
 _BOOK_DIR_RE = re.compile(r"^(?P<series>.+?)\s*-\s*Book\s+(?P<book>\d+)\s*$", re.IGNORECASE)
-_CHAPTER_FILE_RE = re.compile(r"Chapter\s+(?P<chapter>\d+)\.mp3$", re.IGNORECASE)
+_CHAPTER_FILE_RE = re.compile(
+    r"Chapter\s+(?P<chapter>\d+)(?:\s*\[(?P<variant>[a-z0-9-]+)\])?\.mp3$", re.IGNORECASE
+)
 
 
 def slugify(name: str) -> str:
@@ -27,9 +29,10 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "series"
 
 
-def object_key_for(series_slug: str, book: int, chapter: int) -> str:
+def object_key_for(series_slug: str, book: int, chapter: int, variant: str = "") -> str:
     """Stable R2 object key for a chapter mp3. Used by both feed and uploader."""
-    return f"{series_slug}/book-{book:02d}/chapter-{chapter:03d}.mp3"
+    suffix = f"-{variant}" if variant else ""
+    return f"{series_slug}/book-{book:02d}/chapter-{chapter:03d}{suffix}.mp3"
 
 
 def feed_key_for(series_slug: str) -> str:
@@ -52,10 +55,12 @@ class Episode:
     path: Path
     size: int
     mtime: float
+    # An alternate render of the chapter (e.g. "chatterbox"), published as its own episode.
+    variant: str = ""
 
     @property
     def object_key(self) -> str:
-        return object_key_for(self.series_slug, self.book, self.chapter)
+        return object_key_for(self.series_slug, self.book, self.chapter, self.variant)
 
     @property
     def version(self) -> str:
@@ -73,7 +78,8 @@ class Episode:
 
     @property
     def title(self) -> str:
-        return f"Book {self.book}, Chapter {self.chapter}"
+        tag = f" ({self.variant.replace('-', ' ').title()})" if self.variant else ""
+        return f"Book {self.book}, Chapter {self.chapter}{tag}"
 
     @property
     def short_series(self) -> str:
@@ -120,10 +126,11 @@ def discover_episodes(exports_dir: Path) -> dict[str, list[Episode]]:
                 path=mp3,
                 size=st.st_size,
                 mtime=st.st_mtime,
+                variant=(cm.group("variant") or "").lower(),
             ))
 
     for eps in series.values():
-        eps.sort(key=lambda e: (e.book, e.chapter))
+        eps.sort(key=lambda e: (e.book, e.chapter, e.variant))
     return series
 
 

@@ -240,3 +240,28 @@ def test_guid_is_unversioned_so_old_episodes_do_not_re_download(tmp_path):
     ep = discover_episodes(exports)["test-series"][0]
     assert ep.guid == "test-series/book-07/chapter-001.mp3"
     assert "?" not in ep.guid
+
+
+def test_tagged_variant_is_its_own_episode_after_the_original(tmp_path):
+    exports = _make_exports(tmp_path, {"Test Series - Book 9": [12]})
+    (exports / "Test Series - Book 9" / "Test Series - Book 9 - Chapter 12 [chatterbox].mp3").write_bytes(b"y" * 900)
+
+    eps = discover_episodes(exports)["test-series"]
+
+    assert [(e.chapter, e.variant) for e in eps] == [(12, ""), (12, "chatterbox")]
+    assert [e.object_key for e in eps] == [
+        "test-series/book-09/chapter-012.mp3",
+        "test-series/book-09/chapter-012-chatterbox.mp3",
+    ]
+    assert [e.title for e in eps] == ["Book 9, Chapter 12", "Book 9, Chapter 12 (Chatterbox)"]
+
+
+def test_variant_episode_gets_its_own_feed_item(tmp_path):
+    exports = _make_exports(tmp_path, {"Test Series - Book 9": [12]})
+    (exports / "Test Series - Book 9" / "Test Series - Book 9 - Chapter 12 [chatterbox].mp3").write_bytes(b"y" * 900)
+
+    xml = build_all_feeds(exports, BASE, "Author")["test-series"]
+
+    assert xml.count("<item>") == 2
+    assert "<title>Book 9, Chapter 12 (Chatterbox)</title>" in xml
+    assert "chapter-012-chatterbox.mp3" in xml
