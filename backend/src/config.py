@@ -34,7 +34,11 @@ class Settings(BaseSettings):
     # Chatterbox renders in a worker under its own venv (make setup-chatterbox);
     # empty means it is not installed on this host. Its P4 numbers live in tts/profiles.py.
     chatterbox_python: str = ""
-    chatterbox_reference_path: str = str(Path(__file__).parent.parent.parent / "assets" / "voices" / "ref_p241_clean.wav")
+    # The voice: checkpoint/, s3gen_reference.wav and t3_reference.wav (tts/voice.py).
+    # Kept out of git, so a worktree must point this at the main checkout's copy.
+    chatterbox_voice_dir: Path = Path(__file__).parent.parent.parent / "data" / "voices" / "ft1600"
+    # Widens each take's F0 this many times around its median; 1 leaves it alone.
+    chatterbox_pitch_range: float = 1.06
 
     # Optional fast path: whole chapters rendered in batches by chatterbox-vllm
     # (make setup-chatterbox-vllm), under its own venv and with cwd at its clone.
@@ -45,9 +49,9 @@ class Settings(BaseSettings):
     chatterbox_vllm_cfg: float = 0.5
     chatterbox_vllm_diffusion_steps: int = 10
     chatterbox_vllm_max_batch: int = 48
-    # vLLM speaks ~9-10% slower than stock; each vLLM take is sped up by this
-    # before loudness and the pad. Stock takes never are.
-    chatterbox_vllm_tempo: float = 1.05
+    # Each vLLM take's speed is multiplied by this before loudness and the pad;
+    # under 1 slows it, as the fine-tuned voice wants. Stock takes never are.
+    chatterbox_vllm_tempo: float = 0.96
     # Stock chatterbox-tts watermarks every take with Perth; the port does not, so
     # the worker re-applies it. Off only by explicit choice.
     chatterbox_vllm_watermark: bool = True

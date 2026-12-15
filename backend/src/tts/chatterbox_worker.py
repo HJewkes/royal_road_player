@@ -1,7 +1,8 @@
 """Chatterbox render worker: one loaded model, JSON lines in, JSON lines out.
 
-Run as `python -I chatterbox_worker.py --reference REF` under the Chatterbox venv
-(`make setup-chatterbox`). It imports nothing from `src`: that venv's
+Run as `python -I chatterbox_worker.py --checkpoint-dir DIR --reference REF
+--t3-reference REF --pitch-range F` under the Chatterbox venv (`make
+setup-chatterbox`). It imports nothing from `src`: that venv's
 transformers, numpy and librosa conflict with the server's, so the server talks to
 it over a pipe (ChatterboxEngine in chatterbox.py).
 
@@ -41,18 +42,26 @@ def _load_audio_helpers():
 
 
 class ChatterboxRenderer:
-    """The ported P4 render loop: seed, generate, normalise, pad, write PCM_16."""
+    """The ported P4 render loop: seed, generate, widen pitch, normalise, pad, write PCM_16."""
 
     def __init__(self, args):
         import soundfile
         import torch
-        from chatterbox.tts import ChatterboxTTS
+        from chatterbox.tts import ChatterboxTTS, Conditionals
 
         self._torch, self._soundfile = torch, soundfile
         self._audio = _load_audio_helpers()
-        self._model = ChatterboxTTS.from_pretrained(device=args.device)
-        self._model.prepare_conditionals(args.reference, exaggeration=args.exaggeration)
+        self._pitch_range = args.pitch_range
+        self._model = ChatterboxTTS.from_local(args.checkpoint_dir, args.device)
+        s3gen_conds = self._conditionals(args.reference, args.exaggeration)
+        t3_conds = self._conditionals(args.t3_reference, args.exaggeration)
+        # S3Gen keeps its own acoustic prompt but speaks with the T3 clip's speaker.
+        self._model.conds = Conditionals(t3_conds.t3, {**s3gen_conds.gen, "embedding": t3_conds.gen["embedding"]})
         self.sample_rate = self._model.sr
+
+    def _conditionals(self, reference: str, exaggeration: float):
+        self._model.prepare_conditionals(reference, exaggeration=exaggeration)
+        return self._model.conds
 
     def render(self, request: dict) -> dict:
         if request.get("seed") is not None:
@@ -61,6 +70,7 @@ class ChatterboxRenderer:
         start = time.perf_counter()
         wav = self._model.generate(request["text"], **kwargs).squeeze(0).cpu().numpy()
         synth_s = time.perf_counter() - start
+        wav = self._audio.widen_pitch(wav, self.sample_rate, self._pitch_range)
         wav, raw_lufs = self._audio.finish_take(
             wav, self.sample_rate, float(request["target_lufs"]), float(request["trailing_pad_s"])
         )
@@ -90,7 +100,10 @@ def serve(channel, renderer, requests) -> None:
 
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--reference", required=True, help="voice reference wav")
+    parser.add_argument("--checkpoint-dir", required=True, help="T3, S3Gen, voice encoder and tokenizer files")
+    parser.add_argument("--reference", required=True, help="S3Gen's voice reference wav")
+    parser.add_argument("--t3-reference", required=True, help="T3's voice reference wav, also the speaker embedding")
+    parser.add_argument("--pitch-range", type=float, required=True, help="F0 widening around the median; 1 is none")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--exaggeration", type=float, default=0.5)
     return parser.parse_args(argv)

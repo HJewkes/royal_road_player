@@ -1,16 +1,9 @@
 from pathlib import Path
 
-MANIFEST = Path(__file__).resolve().parents[2] / "assets" / "voices" / "ft1600.sha256"
+from src.config import Settings
+from src.tts.voice import ChatterboxVoice
 
-VOICE_FILES = {
-    "checkpoint/t3_cfg.safetensors",
-    "checkpoint/s3gen.safetensors",
-    "checkpoint/ve.safetensors",
-    "checkpoint/tokenizer.json",
-    "checkpoint/conds.pt",
-    "s3gen_reference.wav",
-    "t3_reference.wav",
-}
+MANIFEST = Path(__file__).resolve().parents[2] / "assets" / "voices" / "ft1600.sha256"
 
 
 def _entries() -> dict[str, str]:
@@ -19,7 +12,11 @@ def _entries() -> dict[str, str]:
 
 
 def test_manifest_lists_every_file_the_voice_needs():
-    assert set(_entries()) == VOICE_FILES
+    """Catches a file the voice loads missing from the manifest, so check-voice would pass without it."""
+    voice_dir = Path("/voice")
+    voice = ChatterboxVoice.from_settings(Settings(_env_file=None, chatterbox_voice_dir=voice_dir))
+
+    assert set(_entries()) == {str(path.relative_to(voice_dir)) for path in voice.files()}
 
 
 def test_manifest_digests_are_sha256_hex():

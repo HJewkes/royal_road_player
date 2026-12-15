@@ -15,6 +15,7 @@ from pathlib import Path
 
 from src.config import get_settings
 from src.tts.profiles import P4, ChatterboxProfile
+from src.tts.voice import ChatterboxVoice
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ WORKER = Path(__file__).with_name("chatterbox_worker.py")
 
 
 class ChatterboxUnavailable(RuntimeError):
-    """No usable Chatterbox interpreter or reference on this host."""
+    """No usable Chatterbox interpreter or voice on this host."""
 
 
 class ChatterboxWorkerError(RuntimeError):
@@ -39,7 +40,7 @@ class ChatterboxEngine:
     def __init__(
         self,
         python: str | None = None,
-        reference: str | None = None,
+        voice: ChatterboxVoice | None = None,
         profile: ChatterboxProfile = P4,
         device: str = "cuda",
         load_timeout_s: float = 600.0,
@@ -47,8 +48,8 @@ class ChatterboxEngine:
     ):
         settings = get_settings()
         self.python = settings.chatterbox_python if python is None else python
-        self.reference = settings.chatterbox_reference_path if reference is None else reference
-        _check_runnable(self.python, self.reference)
+        self.voice = voice or ChatterboxVoice.from_settings(settings)
+        _check_runnable(self.python, self.voice)
         self.profile = profile
         self.device = device
         self.load_timeout_s = load_timeout_s
@@ -124,7 +125,9 @@ class ChatterboxEngine:
 
     def _spawn(self) -> None:
         command = [
-            self.python, "-I", str(WORKER), "--reference", str(self.reference),
+            self.python, "-I", str(WORKER), "--checkpoint-dir", str(self.voice.checkpoint_dir),
+            "--reference", str(self.voice.s3gen_reference), "--t3-reference", str(self.voice.t3_reference),
+            "--pitch-range", str(self.voice.pitch_range),
             "--device", self.device, "--exaggeration", str(self.profile.exaggeration),
         ]
         self._process = subprocess.Popen(
@@ -153,7 +156,7 @@ def pump_lines(stream, replies: queue.Queue) -> None:
     replies.put(None)
 
 
-def _check_runnable(python: str, reference: str) -> None:
+def _check_runnable(python: str, voice: ChatterboxVoice) -> None:
     if not python:
         raise ChatterboxUnavailable(
             "Chatterbox needs its own interpreter: set AUDIOBOOK_CHATTERBOX_PYTHON to the "
@@ -161,5 +164,8 @@ def _check_runnable(python: str, reference: str) -> None:
         )
     if not Path(python).is_file():
         raise ChatterboxUnavailable(f"AUDIOBOOK_CHATTERBOX_PYTHON does not exist: {python}")
-    if not Path(reference).is_file():
-        raise ChatterboxUnavailable(f"Chatterbox voice reference not found: {reference}")
+    missing = voice.missing_files()
+    if missing:
+        raise ChatterboxUnavailable(
+            f"set AUDIOBOOK_CHATTERBOX_VOICE_DIR; voice files missing: {', '.join(map(str, missing))}"
+        )

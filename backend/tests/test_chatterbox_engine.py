@@ -2,7 +2,7 @@
 
 The fake stands in for the venv-chatterbox python: it runs the real worker's
 protocol plumbing (chatterbox_worker.main) with a renderer that loads no model.
-It records each request and its pid next to the output wav, and it prints to
+It records each request, its pid and its arguments next to the output wav, and it prints to
 stdout the way the model libraries do.
 """
 
@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 
 from src.tts.chatterbox import ChatterboxEngine, ChatterboxUnavailable
+from src.tts.voice import ChatterboxVoice
+from tests.voice_files import write_voice
 
 FAKE_WORKER = '''#!{python}
 import importlib.util, json, os, sys
@@ -30,13 +32,14 @@ class FakeRenderer:
     sample_rate = 24000
 
     def __init__(self, args):
+        self.args = vars(args)
         print("loaded PerthNet")
         os.write(1, b"native library banner\\n")
 
     def render(self, request):
         print("sampling 100%")
         Path(request["out"]).write_bytes(b"wav")
-        Path(request["out"] + ".json").write_text(json.dumps({{**request, "pid": os.getpid()}}))
+        Path(request["out"] + ".json").write_text(json.dumps({{**request, "pid": os.getpid(), "args": self.args}}))
         return {{"audio_s": 1.0, "raw_lufs": -23.0, "synth_s": 0.1}}
 
 
@@ -45,13 +48,17 @@ worker.main(sys.argv[3:], renderer_factory=FakeRenderer)
 
 
 @pytest.fixture
-def engine(tmp_path):
+def voice(tmp_path):
+    voice_dir = write_voice(tmp_path / "voice")
+    return ChatterboxVoice(voice_dir / "checkpoint", voice_dir / "s3gen_reference.wav", voice_dir / "t3_reference.wav", 1.2)
+
+
+@pytest.fixture
+def engine(tmp_path, voice):
     fake = tmp_path / "fake-python"
     fake.write_text(FAKE_WORKER.format(python=sys.executable))
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
-    reference = tmp_path / "reference.wav"
-    reference.write_bytes(b"wav")
-    engine = ChatterboxEngine(python=str(fake), reference=str(reference), load_timeout_s=30, request_timeout_s=30)
+    engine = ChatterboxEngine(python=str(fake), voice=voice, load_timeout_s=30, request_timeout_s=30)
     yield engine
     engine.close()
 
@@ -72,6 +79,24 @@ def test_engine_sends_p4_params_and_seed(engine, tmp_path):
         "min_p": 0.05, "repetition_penalty": 1.2, "top_p": 1.0,
     }
     assert (request["target_lufs"], request["trailing_pad_s"]) == (-20.0, 0.25)
+
+
+def test_engine_passes_the_voice_to_its_worker(engine, voice, tmp_path):
+    """Catches an argument dropped from the spawn command, or the two references swapped."""
+    path, _ = engine.synthesize("A calm sea.", tmp_path / "a.wav", seed=1)
+
+    args = _recorded(path)["args"]
+    assert args["checkpoint_dir"] == str(voice.checkpoint_dir)
+    assert (args["reference"], args["t3_reference"]) == (str(voice.s3gen_reference), str(voice.t3_reference))
+    assert args["pitch_range"] == 1.2
+
+
+def test_missing_voice_file_raises_clear_error(voice):
+    """Catches checking only one reference: the worker would spawn and die on load."""
+    (voice.checkpoint_dir / "t3_cfg.safetensors").unlink()
+
+    with pytest.raises(ChatterboxUnavailable, match="AUDIOBOOK_CHATTERBOX_VOICE_DIR.*t3_cfg.safetensors"):
+        ChatterboxEngine(python=sys.executable, voice=voice)
 
 
 def test_override_replaces_one_param_and_keeps_the_rest(engine, tmp_path):
@@ -98,9 +123,6 @@ def test_worker_protocol_survives_library_prints(engine, tmp_path):
 
 
 @pytest.mark.parametrize("python", ["", "/nonexistent/venv-chatterbox/bin/python"])
-def test_missing_interpreter_raises_clear_error(python, tmp_path):
-    reference = tmp_path / "reference.wav"
-    reference.write_bytes(b"wav")
-
+def test_missing_interpreter_raises_clear_error(python, voice):
     with pytest.raises(ChatterboxUnavailable, match="AUDIOBOOK_CHATTERBOX_PYTHON"):
-        ChatterboxEngine(python=python, reference=str(reference))
+        ChatterboxEngine(python=python, voice=voice)

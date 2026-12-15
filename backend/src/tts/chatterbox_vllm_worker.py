@@ -1,21 +1,22 @@
 """chatterbox-vllm batch worker: one loaded model, a chapter per request line.
 
 Run as `python -I chatterbox_vllm_worker.py --max-batch N [--no-watermark]
---idle-timeout S` under the chatterbox-vllm venv (`make setup-chatterbox-vllm`),
-with cwd at the clone: the port resolves `./t3-model` from cwd. CFG is
-process-global in the port, so it arrives as env CHATTERBOX_CFG_SCALE, never as a
-kwarg; a worker serves one CFG for its whole life. It imports nothing from `src`;
-VllmBatchRenderer (batch.py) drives it over a pipe.
+--idle-timeout S --checkpoint-dir DIR` under the chatterbox-vllm venv (`make
+setup-chatterbox-vllm`), with cwd at the clone: the port resolves `./t3-model`
+from cwd. CFG is process-global in the port, so it arrives as env
+CHATTERBOX_CFG_SCALE, never as a kwarg; a worker serves one CFG and one checkpoint
+for its whole life. It imports nothing from `src`; VllmBatchRenderer (batch.py)
+drives it over a pipe.
 
 Protocol: once loaded it writes {"ready": true}. Each request line holds the
-reference, the sampling kwargs, `diffusion_steps`, the post-processing numbers
-and `items` [{index, text, out, seed?}]. The port generates `max_batch` items'
+S3Gen and T3 references, the sampling kwargs, `diffusion_steps`, the
+post-processing numbers and `items` [{index, text, out, seed?}]. The port generates `max_batch` items'
 speech tokens at a time with T3, an item with a seed sampling on its own
 generator (SeededT3); its one-take-at-a-time S3Gen is swapped for
 BatchedS3Gen (s3gen_batch.py), which decodes them in padded sub-batches. Each
-take is sped up by `tempo` (ffmpeg atempo), watermarked with Perth as stock
-chatterbox-tts does, then loudness-normalised and padded by finish_take, and
-written PCM_16. One reply line per item goes out as each batch finishes:
+take has its pitch widened by `pitch_range` (Praat PSOLA) and its speed multiplied
+by `tempo` (ffmpeg atempo), is watermarked with Perth as stock chatterbox-tts
+does, then loudness-normalised and padded by finish_take, and written PCM_16. One reply line per item goes out as each batch finishes:
 {index, ok, audio_s, raw_lufs} or {index, ok: false, error}; then {"done": true}
 ends the chapter. A batch that fails to generate ends the chapter with
 {"done": true, "error"} and the worker exits, since a failed CUDA context is not
@@ -83,7 +84,7 @@ def _load_watermarker(enabled: bool):
 
 
 def change_tempo(wav: np.ndarray, sample_rate: int, factor: float) -> np.ndarray:
-    """Speed the take up by `factor` without changing pitch (ffmpeg atempo)."""
+    """Multiply the take's speed by `factor` without changing pitch (ffmpeg atempo)."""
     if factor == 1.0:
         return wav
     command = [
@@ -142,13 +143,26 @@ def _with_seed(sampling_params, seed):
     return seeded
 
 
+def link_t3_weights(checkpoint_dir: Path) -> None:
+    """Point the clone's T3 weights at the checkpoint.
+
+    vLLM loads T3 from ./t3-model, which from_local leaves alone: without this it
+    would serve whatever was linked last while the rest loads the checkpoint.
+    """
+    link = Path.cwd() / "t3-model" / "model.safetensors"
+    link.unlink(missing_ok=True)
+    link.symlink_to(checkpoint_dir / "t3_cfg.safetensors")
+
+
 class BatchWorker:
-    def __init__(self, max_batch: int, watermark: bool, results):
+    def __init__(self, checkpoint_dir: Path, max_batch: int, watermark: bool, results):
         self.max_batch, self.results = max_batch, results
         self.audio = _load_sibling("chatterbox_audio")
         self.watermarker = _load_watermarker(watermark)
-        self.model = ChatterboxTTS.from_pretrained(
-            max_batch_size=max_batch, max_model_len=MAX_MODEL_LEN, max_num_seqs=max_batch
+        link_t3_weights(checkpoint_dir)
+        self.model = ChatterboxTTS.from_local(
+            checkpoint_dir, variant="english",
+            max_batch_size=max_batch, max_model_len=MAX_MODEL_LEN, max_num_seqs=max_batch,
         )
         self.s3gen = _load_sibling("s3gen_batch").BatchedS3Gen(
             self.model.s3gen, S3GEN_MAX_PADDED_TOKENS, S3GEN_FLOW_DTYPE
@@ -173,7 +187,10 @@ class BatchWorker:
         print(f"batch of {len(items)} in {time.perf_counter() - began:.1f}s", file=sys.stderr, flush=True)
 
     def _generate(self, texts: list[str], seeds: list) -> list:
-        ref, cond_emb = self.model.get_audio_conditionals(self.request["reference"])
+        s3gen_ref, _ = self.model.get_audio_conditionals(self.request["reference"])
+        t3_ref, cond_emb = self.model.get_audio_conditionals(self.request["t3_reference"])
+        # S3Gen keeps its own acoustic prompt but speaks with the T3 clip's speaker.
+        ref = {**s3gen_ref, "embedding": t3_ref["embedding"]}
         collector, port_s3gen, port_t3 = SpeechTokenCollector(), self.model.s3gen, self.model.t3
         self.model.s3gen, self.model.t3 = collector, SeededT3(port_t3, seeds)
         try:
@@ -195,7 +212,9 @@ class BatchWorker:
 
     def _post_process(self, out: Path, wav) -> dict:
         rate, req = self.model.sr, self.request
-        audio = change_tempo(np.asarray(wav, dtype=np.float32).reshape(-1), rate, float(req["tempo"]))
+        audio = np.asarray(wav, dtype=np.float32).reshape(-1)
+        audio = self.audio.widen_pitch(audio, rate, float(req["pitch_range"]))
+        audio = change_tempo(audio, rate, float(req["tempo"]))
         if self.watermarker is not None:
             audio = self.watermarker.apply_watermark(audio, sample_rate=rate)
         audio, raw_lufs = self.audio.finish_take(audio, rate, float(req["target_lufs"]), float(req["trailing_pad_s"]))
@@ -236,6 +255,7 @@ def serve(worker: BatchWorker, lines: queue.Queue, idle_timeout_s: float) -> Non
 
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--checkpoint-dir", type=Path, required=True, help="absolute; cwd is the clone")
     parser.add_argument("--max-batch", type=int, required=True)
     parser.add_argument("--no-watermark", action="store_true")
     parser.add_argument("--idle-timeout", type=float, required=True, help="seconds without a request before exiting")
@@ -244,7 +264,7 @@ def _parse_args(argv):
 
 def main(argv=None) -> None:
     args = _parse_args(argv)
-    worker = BatchWorker(args.max_batch, not args.no_watermark, CHANNEL)
+    worker = BatchWorker(args.checkpoint_dir, args.max_batch, not args.no_watermark, CHANNEL)
     lines: queue.Queue = queue.Queue()
     threading.Thread(target=_pump_lines, args=(sys.stdin, lines), daemon=True).start()
     try:

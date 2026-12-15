@@ -81,8 +81,9 @@ class VllmProfile:
 # T1: the owner's chatterbox-vllm settings (2026-10-20), with CFG 0.5 set in
 # Settings.chatterbox_vllm_cfg. vLLM speech is ~9-10% slower than stock, so its
 # guard is calibrated on its own output: 20.4 letters/s = 1.10 x 18.57, the max
-# over 324 ch18 vLLM takes >= min_letters, measured after the 1.05 tempo step
-# and without the pad.
+# over 324 ch18 vLLM takes >= min_letters, measured after a 1.05 tempo step and
+# without the pad. It still fits the ft1600 voice at tempo 0.96, whose fastest
+# take of 551 runs at 18.47.
 T1 = VllmProfile(
     name="t1",
     exaggeration=0.5,
