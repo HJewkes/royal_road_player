@@ -50,7 +50,7 @@ def calls(monkeypatch):
         output_path.write_bytes(b"".join(f.read_bytes() for f in audio_files))
         return output_path
 
-    def fake_convert(self, input_path, output_path, format):
+    def fake_convert(self, input_path, output_path, format, filters=""):
         recorded["convert"] += 1
         output_path.write_bytes(input_path.read_bytes())
         return output_path

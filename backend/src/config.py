@@ -15,6 +15,14 @@ class PatreonSeries(BaseModel):
     title: str
 
 
+class EqBand(BaseModel):
+    """One parametric ffmpeg `equalizer` band, its width given in octaves."""
+
+    frequency_hz: float
+    width_octaves: float
+    gain_db: float
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -39,6 +47,12 @@ class Settings(BaseSettings):
     chatterbox_voice_dir: Path = Path(__file__).parent.parent.parent / "data" / "voices" / "ft1600"
     # Widens each take's F0 this many times around its median; 1 leaves it alone.
     chatterbox_pitch_range: float = 1.06
+    # Applied when a Chatterbox-stamped chapter is encoded to mp3 or m4b (never wav,
+    # never XTTS chapters); an empty list encodes without any filter.
+    chatterbox_export_eq: list[EqBand] = [
+        EqBand(frequency_hz=1800, width_octaves=1.8, gain_db=-1.0),
+        EqBand(frequency_hz=4000, width_octaves=1.0, gain_db=-1.6),
+    ]
 
     # Optional fast path: whole chapters rendered in batches by chatterbox-vllm
     # (make setup-chatterbox-vllm), under its own venv and with cwd at its clone.
