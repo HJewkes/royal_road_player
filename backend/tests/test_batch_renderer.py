@@ -20,6 +20,7 @@ import stat
 import sys
 import time
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ from src.tts.batch import WORKER, VllmBatchRenderer, render_chapter_batched
 from src.tts.early_stop import spoken_letters, take_shortfall
 from src.tts.profiles import T1
 from src.tts.verified import SEED_STRIDE
+from tests.voice_files import write_voice
 
 SAMPLE_RATE = 24000
 NATURAL_LETTERS_PER_S = 14.0
@@ -88,18 +90,20 @@ class ChatterboxTTS:
         self.s3gen, self.t3 = PortS3Gen(), LLM()
 
     @classmethod
-    def from_pretrained(cls, **kwargs):
-        _log({{"event": "load", "pid": os.getpid(), "cwd": os.getcwd(), "cfg": os.environ.get("CHATTERBOX_CFG_SCALE"), **kwargs}})
+    def from_local(cls, ckpt_dir, **kwargs):
+        _log({{"event": "load", "pid": os.getpid(), "cwd": os.getcwd(), "cfg": os.environ.get("CHATTERBOX_CFG_SCALE"),
+              "checkpoint": str(ckpt_dir), "t3_weights": os.readlink("t3-model/model.safetensors"), **kwargs}})
         return cls()
 
     def get_audio_conditionals(self, audio_prompt_path):
         if not isinstance(self.s3gen, PortS3Gen):
             raise AssertionError("the port's S3Gen was not put back")
-        return {{"reference": audio_prompt_path}}, "cond_emb"
+        name = os.path.basename(audio_prompt_path)
+        return {{"reference": audio_prompt_path, "embedding": "speaker of " + name}}, "cond_emb of " + name
 
     def generate_with_conds(self, prompts, s3gen_ref, cond_emb, **kwargs):
         seeds = self.t3.generate(prompts, sampling_params=SamplingParams(temperature=kwargs["temperature"]))
-        _log({{"event": "generate", "prompts": prompts, "seeds": seeds, **kwargs}})
+        _log({{"event": "generate", "prompts": prompts, "seeds": seeds, "cond_emb": cond_emb, **kwargs}})
         if any("crash here" in p for p in prompts):
             raise RuntimeError("CUDA error: out of memory")
         if any("die here" in p or ("die on retake" in p and seed is not None) for p, seed in zip(prompts, seeds)):
@@ -139,6 +143,18 @@ class BatchedS3Gen:
         return [(0.1 * np.sin(2 * np.pi * 220 * np.arange(len(t)) / 24000))[None, :] for t in token_seqs]
 '''
 
+LOG_WIDEN_PITCH = '''
+
+import json, os
+_widen_pitch = widen_pitch
+
+
+def widen_pitch(wav, sample_rate, factor):
+    with open(os.environ["FAKE_VLLM_LOG"], "a") as log:
+        log.write(json.dumps({"event": "widen_pitch", "samples": len(wav), "factor": factor}) + "\\n")
+    return _widen_pitch(wav, sample_rate, factor)
+'''
+
 CHUNKS = [
     (4, "The lantern swung above the quiet harbour while the gulls circled overhead."),
     (5, "Nobody spoke."),
@@ -154,19 +170,20 @@ def _write(path: Path, text: str) -> Path:
 
 @pytest.fixture
 def vllm(tmp_path, monkeypatch):
-    """A configured renderer factory, vllm(watermark=..., tempo=..., perth=...); closes them all after."""
+    """A configured renderer factory, vllm(perth=..., <setting>=...); closes them all after."""
     clone = tmp_path / "clone"
-    clone.mkdir()
+    (clone / "t3-model").mkdir(parents=True)
+    (clone / "t3-model" / "model.safetensors").symlink_to("stock-weights")
     log = tmp_path / "vllm.log"
     monkeypatch.setenv("FAKE_VLLM_LOG", str(log))
     _write(tmp_path / "stubs" / "model" / "chatterbox_vllm" / "__init__.py", "")
     _write(tmp_path / "stubs" / "model" / "chatterbox_vllm" / "tts.py", STUB_TTS.format(pace=NATURAL_LETTERS_PER_S))
     _write(tmp_path / "stubs" / "perth" / "perth" / "__init__.py", STUB_PERTH)
-    reference = _write(tmp_path / "reference.wav", "wav")
+    voice_dir = write_voice(tmp_path / "voice")
     worker = tmp_path / "worker" / WORKER.name
     worker.parent.mkdir()
     shutil.copy(WORKER, worker)
-    shutil.copy(WORKER.with_name("chatterbox_audio.py"), worker.parent)
+    _write(worker.with_name("chatterbox_audio.py"), WORKER.with_name("chatterbox_audio.py").read_text() + LOG_WIDEN_PITCH)
     _write(worker.with_name("s3gen_batch.py"), STUB_S3GEN_BATCH)
 
     def make(perth: bool = True, **overrides):
@@ -175,15 +192,16 @@ def vllm(tmp_path, monkeypatch):
         python.chmod(python.stat().st_mode | stat.S_IXUSR)
         settings = get_settings().model_copy(update={
             "chatterbox_vllm_python": str(python), "chatterbox_vllm_dir": str(clone),
-            "chatterbox_vllm_tempo": 1.0, "chatterbox_vllm_timeout_s": 60.0, **overrides,
+            "chatterbox_vllm_tempo": 1.0, "chatterbox_vllm_timeout_s": 60.0,
+            "chatterbox_voice_dir": voice_dir, "chatterbox_pitch_range": 1.0, **overrides,
         })
-        renderers.append(VllmBatchRenderer(settings=settings, reference=str(reference)))
+        renderers.append(VllmBatchRenderer(settings=settings))
         return renderers[-1]
 
     renderers: list[VllmBatchRenderer] = []
     make.log = lambda: [json.loads(line) for line in log.read_text().splitlines()]
     make.loads = lambda: [event for event in make.log() if event["event"] == "load"]
-    make.clone = clone
+    make.clone, make.voice_dir = clone, voice_dir
     yield make
     for renderer in renderers:
         renderer.close()
@@ -258,7 +276,64 @@ def test_t3_tokens_decode_through_batched_s3gen_with_the_reference(vllm, tmp_pat
     decodes = [event for event in vllm.log() if event["event"] == "s3gen"]
     assert [event["takes"] for event in decodes] == [2, 1]
     assert all(event["n_timesteps"] == 10 for event in decodes)
-    assert all(Path(event["ref"]["reference"]).name == "reference.wav" for event in decodes)
+    assert all(Path(event["ref"]["reference"]).name == "s3gen_reference.wav" for event in decodes)
+
+
+def test_worker_loads_the_configured_checkpoint(vllm, tmp_path):
+    """Catches the clone's T3 symlink left on the stock weights: vLLM would speak with
+    those while everything else loads the fine-tune, and nothing would fail."""
+    vllm().render_chapter(CHUNKS, tmp_path / "chunks")
+
+    checkpoint = vllm.voice_dir / "checkpoint"
+    load = vllm.loads()[0]
+    assert (load["checkpoint"], load["variant"]) == (str(checkpoint), "english")
+    assert load["t3_weights"] == str(checkpoint / "t3_cfg.safetensors")
+
+
+def test_t3_and_s3gen_use_their_own_references(vllm, tmp_path):
+    """Catches S3Gen prompted from the T3 clip (or the reverse), and its speaker embedding not swapped."""
+    vllm().render_chapter(CHUNKS, tmp_path / "chunks")
+
+    generate = next(event for event in vllm.log() if event["event"] == "generate")
+    decode = next(event for event in vllm.log() if event["event"] == "s3gen")
+    assert generate["cond_emb"] == "cond_emb of t3_reference.wav"
+    assert decode["ref"] == {"reference": str(vllm.voice_dir / "s3gen_reference.wav"),
+                             "embedding": "speaker of t3_reference.wav"}
+
+
+def test_changing_the_checkpoint_respawns_the_worker(vllm, tmp_path):
+    """Catches the checkpoint left out of the spawn key: the warm worker would keep the old voice."""
+    renderer = vllm()
+    renderer.render_chapter(CHUNKS, tmp_path / "ch1")
+    other = write_voice(tmp_path / "other-voice") / "checkpoint"
+    renderer.voice = replace(renderer.voice, checkpoint_dir=other)
+
+    renderer.render_chapter(CHAPTER_TWO, tmp_path / "ch2")
+
+    assert [event["checkpoint"] for event in vllm.loads()] == [str(vllm.voice_dir / "checkpoint"), str(other)]
+    assert vllm.loads()[1]["t3_weights"] == str(other / "t3_cfg.safetensors")
+
+
+def test_missing_voice_sends_the_chapter_to_stock(vllm, tmp_path):
+    """Catches the voice check dropped from _check_runnable: the worker would spawn and die on load."""
+    (vllm.voice_dir / "t3_reference.wav").unlink()
+    stock = FakeStock()
+
+    report = render_chapter_batched(CHUNKS, tmp_path / "chunks", vllm(), lambda: stock)
+
+    assert "AUDIOBOOK_CHATTERBOX_VOICE_DIR" in report.batch_failed and "t3_reference.wav" in report.batch_failed
+    assert len(stock.calls) == len(CHUNKS)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_pitch_is_widened_before_the_tempo_step(vllm, tmp_path):
+    """Catches the pitch step dropped, given another factor, or run on the tempo-changed take."""
+    vllm(chatterbox_pitch_range=1.06, chatterbox_vllm_tempo=0.5).render_chapter(CHUNKS[:1], tmp_path / "chunks")
+
+    widened = next(event for event in vllm.log() if event["event"] == "widen_pitch")
+    watermarked = next(event for event in vllm.log() if event["event"] == "watermark")
+    assert widened["factor"] == 1.06
+    assert watermarked["samples"] == pytest.approx(2 * widened["samples"], rel=0.05)
 
 
 def test_every_vllm_take_is_watermarked(vllm, tmp_path):

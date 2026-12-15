@@ -1,4 +1,4 @@
-"""Per-chunk post-processing for Chatterbox takes: loudness, peak limit, trailing pad.
+"""Per-chunk post-processing for Chatterbox takes: pitch range, loudness, peak limit, trailing pad.
 
 Imports nothing from `src`: the Chatterbox worker loads this file by path from
 its own venv, and CI imports it from the main one.
@@ -19,6 +19,31 @@ PEAK_CEILING = 10 ** (-1.0 / 20)
 # after it: long enough that the ramp is not heard as a click, short enough that
 # only the peak's own syllable is quieter.
 LIMITER_RAMP_S = 0.005
+
+PITCH_FLOOR_HZ = 60
+PITCH_CEILING_HZ = 400
+PITCH_STEP_S = 0.01
+
+
+def widen_pitch(wav: np.ndarray, sample_rate: int, factor: float) -> np.ndarray:
+    """Widen the take's F0 `factor` times around its median, keeping formants and length (Praat PSOLA)."""
+    if factor == 1:
+        return wav
+    import parselmouth
+    from parselmouth.praat import call
+
+    sound = parselmouth.Sound(np.asarray(wav, dtype=np.float64), sampling_frequency=sample_rate)
+    f0 = sound.to_pitch(pitch_floor=PITCH_FLOOR_HZ, pitch_ceiling=PITCH_CEILING_HZ).selected_array["frequency"]
+    voiced = f0[f0 > 0]
+    if not voiced.size:
+        return wav
+    median = float(np.median(voiced))
+    manipulation = call(sound, "To Manipulation", PITCH_STEP_S, PITCH_FLOOR_HZ, PITCH_CEILING_HZ)
+    tier = call(manipulation, "Extract pitch tier")
+    call(tier, "Formula", f"{median} * (self / {median}) ^ {factor}")
+    call([tier, manipulation], "Replace pitch tier")
+    widened = call(manipulation, "Get resynthesis (overlap-add)")
+    return widened.values[0][:len(wav)].astype(np.float32)
 
 
 def finish_take(

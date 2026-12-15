@@ -34,6 +34,7 @@ from src.tts.chatterbox import pump_lines
 from src.tts.early_stop import take_shortfall
 from src.tts.profiles import T1, VllmProfile
 from src.tts.verified import SEED_STRIDE, synthesize_verified
+from src.tts.voice import ChatterboxVoice
 from src.validation.phonemes import detect_hallucinations, load_slice
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ WORKER = Path(__file__).with_name("chatterbox_vllm_worker.py")
 
 
 class VllmUnavailable(RuntimeError):
-    """No chatterbox-vllm interpreter or clone configured on this host."""
+    """No chatterbox-vllm interpreter, clone or voice on this host."""
 
 
 class BatchRenderError(RuntimeError):
@@ -87,10 +88,10 @@ class VllmBatchRenderer:
     respawns the worker. close() frees the GPU at once.
     """
 
-    def __init__(self, settings=None, profile: VllmProfile = T1, reference: Optional[str] = None):
+    def __init__(self, settings=None, profile: VllmProfile = T1, voice: Optional[ChatterboxVoice] = None):
         self.settings = settings or get_settings()
         self.profile = profile
-        self.reference = reference or self.settings.chatterbox_reference_path
+        self.voice = voice or ChatterboxVoice.from_settings(self.settings)
         self._process: Optional[subprocess.Popen] = None
         self._spawned_with: Optional[tuple] = None
         self._replies: queue.Queue = queue.Queue()
@@ -122,9 +123,11 @@ class VllmBatchRenderer:
             process.wait()
 
     def _request(self, chunks: list[tuple[int, str]], paths: dict[int, Path], seeds: dict[int, int]) -> dict:
-        s, p = self.settings, self.profile
+        s, p, voice = self.settings, self.profile, self.voice
         return {
-            "reference": str(Path(self.reference).resolve()),
+            "reference": str(voice.s3gen_reference),
+            "t3_reference": str(voice.t3_reference),
+            "pitch_range": voice.pitch_range,
             "sampling": p.sampling_kwargs(),
             "diffusion_steps": s.chatterbox_vllm_diffusion_steps,
             "tempo": s.chatterbox_vllm_tempo,
@@ -168,7 +171,8 @@ class VllmBatchRenderer:
     def _spawn_key(self) -> tuple:
         s = self.settings
         return (s.chatterbox_vllm_python, s.chatterbox_vllm_dir, s.chatterbox_vllm_cfg,
-                s.chatterbox_vllm_max_batch, s.chatterbox_vllm_watermark, s.chatterbox_vllm_idle_timeout_s)
+                s.chatterbox_vllm_max_batch, s.chatterbox_vllm_watermark, s.chatterbox_vllm_idle_timeout_s,
+                self.voice.checkpoint_dir)
 
     def _spawn(self, key: tuple) -> None:
         s = self.settings
@@ -177,6 +181,7 @@ class VllmBatchRenderer:
         command = [
             s.chatterbox_vllm_python, "-I", str(WORKER), "--max-batch", str(s.chatterbox_vllm_max_batch),
             "--idle-timeout", str(s.chatterbox_vllm_idle_timeout_s),
+            "--checkpoint-dir", str(self.voice.checkpoint_dir),
         ] + ([] if s.chatterbox_vllm_watermark else ["--no-watermark"])
         self._process = subprocess.Popen(
             command, cwd=s.chatterbox_vllm_dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -222,6 +227,9 @@ class VllmBatchRenderer:
             raise VllmUnavailable("set AUDIOBOOK_CHATTERBOX_VLLM_PYTHON (make setup-chatterbox-vllm)")
         if not s.chatterbox_vllm_dir or not Path(s.chatterbox_vllm_dir).is_dir():
             raise VllmUnavailable("set AUDIOBOOK_CHATTERBOX_VLLM_DIR to the chatterbox-vllm clone")
+        missing = self.voice.missing_files()
+        if missing:
+            raise VllmUnavailable(f"set AUDIOBOOK_CHATTERBOX_VOICE_DIR; voice files missing: {', '.join(map(str, missing))}")
 
 
 def _item(index: int, text: str, out: Path, seed: Optional[int]) -> dict:

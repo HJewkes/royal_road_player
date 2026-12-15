@@ -7,6 +7,7 @@ import pytest
 
 from src.discovery import ChunkDiscovery
 from src.tts import engine_stamp, get_tts_engine
+from tests.voice_files import write_voice
 
 XTTS = engine_stamp("xtts")
 CHATTERBOX = engine_stamp("chatterbox")
@@ -119,11 +120,8 @@ def _chatterbox_settings(monkeypatch, **overrides):
 def test_factory_builds_chatterbox_when_its_venv_is_configured(monkeypatch, tmp_path):
     from src.tts.chatterbox import ChatterboxEngine
 
-    reference = tmp_path / "reference.wav"
-    reference.write_bytes(b"wav")
-    _chatterbox_settings(
-        monkeypatch, chatterbox_python=sys.executable, chatterbox_reference_path=str(reference)
-    )
+    voice_dir = write_voice(tmp_path / "voice")
+    _chatterbox_settings(monkeypatch, chatterbox_python=sys.executable, chatterbox_voice_dir=voice_dir)
 
     engine = get_tts_engine("chatterbox")
 
