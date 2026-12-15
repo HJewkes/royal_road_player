@@ -68,6 +68,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ```bash
 make setup-cuda   # creates venv-cu128 (Python 3.12 via uv, CUDA 12.8 torch, MCP deps)
 make check-cuda   # smoke-imports torch/TTS on CUDA, inside gpu-jobs.slice
+make check-voice  # verifies data/voices/ft1600 against assets/voices/ft1600.sha256
 ```
 
 `scripts/venv.sh` picks the venv for the server, tests and MCP server: `$AUDIOBOOK_VENV`, else `venv-cu128`, else `venv311`.
