@@ -351,13 +351,14 @@ class AudioExporter:
         output_path = export_dir / output_name
 
         if format == "wav":
-            # Just copy the WAV
+            # Just copy the WAV: no encode step, so no export EQ either
             shutil.copy(wav_path, output_path)
             logger.info(f"✅ Exported: {output_path}")
             result_path = output_path
         else:
             # Convert using ffmpeg
-            result_path = self._convert_audio(wav_path, output_path, format)
+            filters = self._export_filters(fiction_id, book_number, chapter_number)
+            result_path = self._convert_audio(wav_path, output_path, format, filters)
 
         if result_path:
             # Durable completion marker so a finished chapter stays recognizable
@@ -381,19 +382,37 @@ class AudioExporter:
         chunks = self.chunk_discovery.list_chunks(fiction_id, book_number, chapter_number)
         return _audio_is_stale(wav_path, chunks)
 
+    def _export_filters(self, fiction_id: str, book_number: int, chapter_number: int) -> str:
+        """The export EQ chain for a Chatterbox-stamped chapter, else empty.
+
+        A chapter with no stamp predates stamps and is XTTS, so it stays untouched.
+        """
+        stamp = self.chunk_discovery.read_engine_stamp(fiction_id, book_number, chapter_number)
+        if stamp.get("engine") != "chatterbox":
+            return ""
+        return ",".join(
+            f"equalizer=f={band.frequency_hz:g}:t=o:w={band.width_octaves:.1f}:g={band.gain_db:.1f}"
+            for band in self.settings.chatterbox_export_eq
+        )
+
     def _convert_audio(
         self,
         input_path: Path,
         output_path: Path,
         format: str,
+        filters: str = "",
     ) -> Optional[Path]:
-        """Encode to output_path via a temp file, so a crash never truncates it."""
+        """Encode to output_path via a temp file, so a crash never truncates it.
+
+        `filters` is an ffmpeg -af chain applied before the codec args; empty adds none.
+        """
         if format not in ENCODINGS:
             logger.error(f"Unknown format: {format}")
             return None
         muxer, codec_args = ENCODINGS[format]
         tmp_path = output_path.with_name(output_path.name + TEMP_SUFFIX)
-        cmd = ["ffmpeg", "-y", "-i", str(input_path), *codec_args, "-f", muxer, str(tmp_path)]
+        audio_filter = ["-af", filters] if filters else []
+        cmd = ["ffmpeg", "-y", "-i", str(input_path), *audio_filter, *codec_args, "-f", muxer, str(tmp_path)]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if result.returncode != 0:
