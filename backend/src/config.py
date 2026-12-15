@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # Flagged vLLM takes go back to the warm worker, freshly seeded, this many
     # times before the ones still flagged re-render on stock.
     chatterbox_vllm_retake_rounds: int = 2
+    # Whether the job queue renders whole chapters this way. Only acts when
+    # tts_engine is chatterbox; off sends it chunk by chunk to the worker pool.
+    chatterbox_batch: bool = True
 
     # Self-healing synthesis: after each chunk, a vocab-free phoneme model checks for
     # a hallucinated outburst (phantom audio with no matching text) and re-rolls the
@@ -155,6 +158,10 @@ class Settings(BaseSettings):
     class Config:
         env_prefix = "AUDIOBOOK_"
         env_file = str(Path(__file__).parent.parent.parent / ".env")
+
+    @property
+    def renders_chapters_in_batches(self) -> bool:
+        return self.tts_engine == "chatterbox" and self.chatterbox_batch
 
 
 @lru_cache

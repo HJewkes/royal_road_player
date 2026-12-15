@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from src.config import get_settings
-from src.tts.batch import WORKER, VllmBatchRenderer, render_chapter_batched
+from src.tts.batch import WORKER, BatchRenderError, VllmBatchRenderer, render_chapter_batched
 from src.tts.early_stop import spoken_letters, take_shortfall
 from src.tts.profiles import T1
 from src.tts.verified import SEED_STRIDE
@@ -470,6 +470,41 @@ def test_unconfigured_vllm_renders_the_chapter_on_stock(tmp_path):
 
     assert "AUDIOBOOK_CHATTERBOX_VLLM_PYTHON" in report.batch_failed
     assert len(stock.calls) == len(CHUNKS)
+
+
+class StockFailingOn(FakeStock):
+    def __init__(self, text):
+        super().__init__()
+        self.failing = text
+
+    def synthesize(self, text, output_path, seed=None, **kwargs):
+        if text == self.failing:
+            raise RuntimeError("stock worker died")
+        return super().synthesize(text, output_path, seed, **kwargs)
+
+
+def test_one_stock_failure_does_not_lose_the_other_retakes(vllm, tmp_path):
+    """Catches the exception aborting the loop, and the flagged vLLM take left to pass for a finished chunk."""
+    first, second = (7, "The ferry left at noon and nobody looked back, cut short."), (8, "Mara closed the ledger and went up on deck, cut short.")
+    stock = StockFailingOn(first[1])
+
+    report = render_chapter_batched(CHUNKS + [first, second], tmp_path / "chunks", vllm(), lambda: stock, retake_rounds=0)
+
+    assert report.stock_failed == {7: "stock worker died"}
+    assert not (tmp_path / "chunks" / "007.wav").exists()
+    assert [text for text, _ in stock.calls] == [second[1]]
+
+
+def test_closed_renderer_does_not_spawn_another_worker(vllm, tmp_path):
+    """Catches close() on shutdown being undone by the dead-worker respawn."""
+    renderer = vllm()
+    renderer.render_chapter(CHUNKS, tmp_path / "ch1")
+    renderer.close()
+
+    with pytest.raises(BatchRenderError, match="closed"):
+        renderer.render_chapter(CHAPTER_TWO, tmp_path / "ch2")
+
+    assert len(vllm.loads()) == 1
 
 
 class FakeRecognizer:

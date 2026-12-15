@@ -45,6 +45,7 @@ from src.scraper import get_scraper
 from src.text import TextChunker, TextNormalizer, TableConverter, StatBlockConverter, chunking_for
 from src.text.commentary import apply_recorded_removals, load_records
 from src.text.renderings import UnrenderedSpecBlockError, render_or_raise
+from src.tts.chapter_render import ChapterRenderer
 from src.tts.engines import chunk_seed, engine_stamp
 from src.tts.pool import RenderPool
 from src.utils import (
@@ -82,6 +83,8 @@ async def lifespan(app: FastAPI):
     await job_queue.stop_processing()
     if _render_pool is not None:
         _render_pool.shutdown()
+    if _chapter_renderer is not None:
+        await asyncio.to_thread(_chapter_renderer.close)
     download_queue = get_download_queue()
     await download_queue.stop_processing()
 
@@ -108,14 +111,35 @@ app.add_middleware(
 # ============================================================================
 
 _render_pool: Optional[RenderPool] = None
+_chapter_renderer: Optional[ChapterRenderer] = None
 
 
 async def start_processor():
-    """Start the background job processor."""
+    """Start the background job processor: whole chapters for batched Chatterbox, else chunks."""
+    if get_settings().renders_chapters_in_batches:
+        await _start_chapter_processor()
+    else:
+        await _start_chunk_processor()
+
+
+async def _start_chapter_processor():
+    """One consumer, holding the one warm chatterbox-vllm worker."""
+    global _chapter_renderer
+    renderer = _chapter_renderer = ChapterRenderer(verify=get_settings().verify_synthesis)
+
+    def process_chapter(jobs: list[Job]) -> dict[int, str]:
+        first = jobs[0]
+        chunks_dir = get_chunk_discovery().get_chunks_dir(
+            first.fiction_id, first.book_number, first.chapter_number
+        )
+        return renderer.render([(job.chunk_index, job.text) for job in jobs], chunks_dir)
+
+    await get_job_queue().start_chapter_processing(process_chapter, _export_completed_chapter)
+
+
+async def _start_chunk_processor():
     global _render_pool
     settings = get_settings()
-    queue = get_job_queue()
-    exporter = get_exporter()
 
     # Each worker loads its own engine and phoneme recognizer on first use.
     pool = _render_pool = RenderPool(
@@ -136,24 +160,25 @@ async def start_processor():
             job.text, chunks_dir / f"{job.chunk_index:03d}.wav", seed=chunk_seed(job.chunk_index)
         )
 
-    async def on_chapter_complete(fiction_id: str, book_number: int, chapter_number: int):
-        """Export chapter when all chunks complete."""
-        logger.info(f"Auto-exporting chapter {chapter_number}")
-        path = exporter.export_chapter(fiction_id, book_number, chapter_number)
-        if path:
-            get_event_store().emit(
-                "chapter.completed",
-                fiction_id=fiction_id,
-                book=book_number,
-                chapter=chapter_number,
-                detail={"export_path": str(path)},
-            )
-
-    await queue.start_processing(
+    await get_job_queue().start_processing(
         process_fn=process_job,
-        on_chapter_complete=on_chapter_complete,
+        on_chapter_complete=_export_completed_chapter,
         consumers=pool.workers,
     )
+
+
+async def _export_completed_chapter(fiction_id: str, book_number: int, chapter_number: int):
+    """Export chapter when all chunks complete."""
+    logger.info(f"Auto-exporting chapter {chapter_number}")
+    path = get_exporter().export_chapter(fiction_id, book_number, chapter_number)
+    if path:
+        get_event_store().emit(
+            "chapter.completed",
+            fiction_id=fiction_id,
+            book=book_number,
+            chapter=chapter_number,
+            detail={"export_path": str(path)},
+        )
 
 
 async def start_download_processor():
@@ -837,9 +862,10 @@ async def chunk_chapters(request: ChunkRequest):
     """Chunk normalized text for TTS."""
     chapter_discovery = get_chapter_discovery()
     chunk_discovery = get_chunk_discovery()
-    engine = get_settings().tts_engine
+    settings = get_settings()
+    engine = settings.tts_engine
     chunker = TextChunker(chunking_for(engine))
-    stamp = engine_stamp(engine)
+    stamp = engine_stamp(engine, batch=settings.renders_chapters_in_batches)
 
     chapters = chapter_discovery.list_chapters(request.fiction_id, request.book_number)
     if request.chapter_numbers:

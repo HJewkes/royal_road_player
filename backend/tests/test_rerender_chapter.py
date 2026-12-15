@@ -1,8 +1,13 @@
-"""Tests for the pooled render path in scripts/rerender_chapter.py (fake pool, no models)."""
+"""Tests for the pooled and batched render paths in scripts/rerender_chapter.py (fake pool, no models)."""
 import importlib.util
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from src.discovery import ChunkDiscovery
+from src.tts.batch import BatchReport
 from src.tts.engines import chunk_seed
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "rerender_chapter.py"
@@ -48,3 +53,28 @@ def test_pooled_render_sends_every_chunk_with_its_seed_on_the_chosen_engine(monk
     assert pool.kwargs["engine"] == "chatterbox"
     assert pool.kwargs["workers"] == 2
     assert pool.closed
+
+
+@pytest.mark.parametrize("stock_failed, exports", [({}, [16]), ({1: "stock worker died"}, [])])
+def test_failed_chunks_stop_the_export(monkeypatch, tmp_path, stock_failed, exports):
+    """Catches the stock_failed check removed: export would drop the chunk and ship a silent hole."""
+    exported = []
+
+    def export_chapter(fid, book, ch, fmt):
+        exported.append(ch)
+        return tmp_path / "out.mp3"
+
+    chapters = SimpleNamespace(get_raw_text=lambda *a: "A synthetic line.", save_normalized_text=lambda *a: None)
+    monkeypatch.setattr(rerender_chapter, "get_chapter_discovery", lambda: chapters)
+    monkeypatch.setattr(rerender_chapter, "get_chunk_discovery", lambda: ChunkDiscovery(books_dir=tmp_path))
+    monkeypatch.setattr(rerender_chapter, "get_exporter", lambda: SimpleNamespace(export_chapter=export_chapter))
+    monkeypatch.setattr(rerender_chapter, "render_chapter_batched",
+                        lambda *a, **k: BatchReport(stock_failed=stock_failed))
+    args = SimpleNamespace(batch=True, no_verify=True, workers=1, format="mp3")
+
+    try:
+        rerender_chapter._rerender("f1", 8, 16, "chatterbox", object(), object(), args)
+    except SystemExit as exit_:
+        assert "stock worker died" in str(exit_.code)
+
+    assert exported == exports
