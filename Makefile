@@ -19,7 +19,7 @@
 # $AUDIOBOOK_VENV, else venv-cu128, else venv311.
 # ============================================================================
 
-.PHONY: help setup setup-cuda check-cuda install-timer uninstall-timer teardown rebuild dev dev-bg kill-dev test lint format clean frontend-setup frontend-dev frontend-build dev-all
+.PHONY: help check-voice setup setup-cuda check-cuda install-timer uninstall-timer teardown rebuild dev dev-bg kill-dev test lint format clean frontend-setup frontend-dev frontend-build dev-all
 
 # Default target
 help:
@@ -30,6 +30,7 @@ help:
 	@echo "    make setup          - Create venvs and install dependencies"
 	@echo "    make setup-cuda     - Create venv-cu128 (Linux CUDA) with uv"
 	@echo "    make check-cuda     - Smoke-import torch/TTS on CUDA in gpu-jobs.slice"
+	@echo "    make check-voice    - Verify the ft1600 voice directory checksums"
 	@echo "    make install-timer  - Link and enable the systemd autopull timer (Linux)"
 	@echo "    make uninstall-timer - Disable and unlink the systemd autopull timer"
 	@echo "    make teardown       - Clean everything for fresh start"
@@ -101,6 +102,13 @@ setup-chatterbox:
 	cd backend && uv pip install --python "$(abspath $(CHATTERBOX_VENV))/bin/python" --index-strategy unsafe-best-match \
 		-r requirements-chatterbox.txt --override overrides-chatterbox.txt
 	@echo "✅ $(CHATTERBOX_VENV) ready. Check it with: make check-chatterbox"
+
+# Verify the fine-tuned voice directory against assets/voices/ft1600.sha256
+CHATTERBOX_VOICE_DIR ?= data/voices/ft1600
+.PHONY: check-voice
+
+check-voice:
+	cd "$(CHATTERBOX_VOICE_DIR)" && sha256sum -c "$(abspath assets/voices/ft1600.sha256)"
 
 check-chatterbox:
 	systemd-run --user --slice=gpu-jobs.slice --wait --pipe --quiet --same-dir \
