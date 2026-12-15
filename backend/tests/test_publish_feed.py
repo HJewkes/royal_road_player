@@ -106,11 +106,11 @@ def _export(tmp_path: Path, body: bytes) -> str:
     return "test-series/book-01/chapter-001.mp3"
 
 
-def _publish(monkeypatch, tmp_path: Path, client: FakeR2) -> None:
+def _publish(monkeypatch, tmp_path: Path, client: FakeR2, argv: list[str] | None = None) -> None:
     settings = _settings(tmp_path)
     monkeypatch.setattr(publish_feed, "get_settings", lambda: settings)
     monkeypatch.setattr(publish_feed, "_r2_client", lambda _s: client)
-    assert publish_feed.main() == 0
+    assert publish_feed.main(argv or []) == 0
 
 
 def test_publish_replaces_a_re_exported_chapter(monkeypatch, tmp_path):
@@ -177,9 +177,8 @@ def test_dry_run_lists_replacements_without_uploading(monkeypatch, tmp_path, cap
     folder = tmp_path / "exports" / "Test Series - Book 1"
     (folder / "Test Series - Book 1 - Chapter 2.mp3").write_bytes(b"brand new")
     client = FakeR2({key: b"stale audio!!!!"})
-    monkeypatch.setattr(publish_feed.sys, "argv", ["publish_feed.py", "--dry-run"])
 
-    _publish(monkeypatch, tmp_path, client)
+    _publish(monkeypatch, tmp_path, client, ["--dry-run"])
 
     out = capsys.readouterr().out
     assert client.puts == []
@@ -193,15 +192,14 @@ def _publish_unconfigured(monkeypatch, tmp_path: Path, argv: list[str], client: 
     settings = _settings(tmp_path).model_copy(update={"delivery_base_url": ""})
     monkeypatch.setattr(publish_feed, "get_settings", lambda: settings)
     monkeypatch.setattr(publish_feed, "_r2_client", lambda _s: client)
-    monkeypatch.setattr(publish_feed.sys, "argv", argv)
-    assert publish_feed.main() == 0
+    assert publish_feed.main(argv) == 0
 
 
 def test_dry_run_without_delivery_config_says_nothing_was_compared(monkeypatch, tmp_path, capsys):
     _export(tmp_path, b"audio")
     client = FakeR2({})
 
-    _publish_unconfigured(monkeypatch, tmp_path, ["publish_feed.py", "--dry-run"], client)
+    _publish_unconfigured(monkeypatch, tmp_path, ["--dry-run"], client)
 
     out = capsys.readouterr().out
     assert client.puts == []
@@ -215,9 +213,8 @@ def test_dry_run_with_no_upload_names_the_flag(monkeypatch, tmp_path, capsys):
     settings = _settings(tmp_path)
     monkeypatch.setattr(publish_feed, "get_settings", lambda: settings)
     monkeypatch.setattr(publish_feed, "_r2_client", lambda _s: client)
-    monkeypatch.setattr(publish_feed.sys, "argv", ["publish_feed.py", "--dry-run", "--no-upload"])
 
-    assert publish_feed.main() == 0
+    assert publish_feed.main(["--dry-run", "--no-upload"]) == 0
 
     out = capsys.readouterr().out
     assert client.puts == []

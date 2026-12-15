@@ -13,6 +13,7 @@ Usage:
   publish_feed.py --no-upload  # build locally only
   publish_feed.py --dry-run    # list what would upload against R2; upload nothing
 """
+import argparse
 import hashlib
 import sys
 from pathlib import Path
@@ -213,19 +214,31 @@ def _upload(client, bucket: str, pending: list, feeds: dict[str, str], prefix: s
           f"{len(feeds)} feed(s).")
 
 
-def _skip_reason(settings) -> str:
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--no-upload", action="store_true",
+                        help="build locally only")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="list what would upload against R2; upload nothing")
+    return parser.parse_args(argv)
+
+
+def _skip_reason(settings, no_upload: bool) -> str:
     reasons = []
-    if "--no-upload" in sys.argv:
+    if no_upload:
         reasons.append("--no-upload was given")
     if not _upload_configured(settings):
         reasons.append("delivery is not configured")
     return " and ".join(reasons)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
     settings = get_settings()
-    dry_run = "--dry-run" in sys.argv
-    do_upload = "--no-upload" not in sys.argv and _upload_configured(settings)
+    dry_run = args.dry_run
+    do_upload = not args.no_upload and _upload_configured(settings)
 
     base_url = settings.delivery_base_url or "https://REPLACE-ME.example"
     prefix = settings.delivery_path_prefix
@@ -240,7 +253,7 @@ def main() -> int:
 
     if not do_upload:
         if dry_run:
-            print(f"Dry run — {_skip_reason(settings)}, so nothing was compared "
+            print(f"Dry run — {_skip_reason(settings, args.no_upload)}, so nothing was compared "
                   "against R2 and nothing was uploaded.")
         if not _upload_configured(settings):
             print("Delivery not configured (set AUDIOBOOK_DELIVERY_BASE_URL + R2_*); "
