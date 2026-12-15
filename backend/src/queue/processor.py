@@ -166,6 +166,23 @@ class JobQueue:
 
         return pending_jobs[0] if pending_jobs else None
 
+    def claim_chapter(self) -> list[Job]:
+        """Mark every pending job of the next chapter RUNNING and return them in chunk order.
+
+        There is no await between picking the chapter and marking its jobs, so
+        nothing else on the event loop can claim part of it.
+        """
+        first = self.get_next_job()
+        if first is None:
+            return []
+        chapter = [self._jobs[job_id] for job_id in self._chapter_jobs[first.chapter_key]]
+        jobs = sorted((j for j in chapter if j.status == JobStatus.PENDING), key=lambda j: j.chunk_index)
+        for job in jobs:
+            job.status = JobStatus.RUNNING
+            job.started_at = datetime.utcnow()
+            self._running[job.job_id] = job
+        return jobs
+
     async def start_processing(
         self,
         process_fn: Callable[[Job], tuple[Path, float]],
@@ -194,6 +211,29 @@ class JobQueue:
         self._processor_tasks = [
             asyncio.create_task(self._process_loop(process_fn)) for _ in range(consumers)
         ]
+
+    async def start_chapter_processing(
+        self,
+        process_chapter: Callable[[list[Job]], dict[int, str]],
+        on_chapter_complete: Optional[Callable] = None,
+    ) -> None:
+        """
+        Start background processing of whole chapters, one at a time.
+
+        Args:
+            process_chapter: Renders a chapter's jobs in its own thread and returns the
+                error of each chunk that failed, by chunk index
+            on_chapter_complete: Callback when every chunk of a chapter has rendered
+        """
+        if self._is_running:
+            logger.warning("Processor already running")
+            return
+
+        self._on_chapter_complete = on_chapter_complete
+        self._is_running = True
+
+        logger.info("Starting chapter processor...")
+        self._processor_tasks = [asyncio.create_task(self._chapter_loop(process_chapter))]
 
     async def stop_processing(self) -> None:
         """Stop the background processor."""
@@ -291,6 +331,50 @@ class JobQueue:
             except Exception as e:
                 logger.error(f"Processor error: {e}")
                 await asyncio.sleep(1)
+
+    async def _chapter_loop(self, process_chapter: Callable) -> None:
+        while self._is_running:
+            jobs = self.claim_chapter()
+            if not jobs:
+                await asyncio.sleep(1)
+                continue
+            try:
+                await self._run_chapter(jobs, process_chapter)
+            except Exception as e:
+                logger.error(f"Processor error: {e}")
+                await asyncio.sleep(1)
+
+    async def _run_chapter(self, jobs: list[Job], process_chapter: Callable) -> None:
+        chapter_key = jobs[0].chapter_key
+        logger.info(f"Processing chapter {chapter_key}: {len(jobs)} chunks")
+        try:
+            errors = await asyncio.to_thread(process_chapter, jobs)
+        except Exception as e:
+            logger.exception(f"Chapter render failed: {chapter_key}")
+            errors = {job.chunk_index: str(e) or repr(e) for job in jobs}
+        finally:
+            for job in jobs:
+                self._running.pop(job.job_id, None)
+
+        self._finish_chapter(jobs, errors)
+        # Unlike the per-chunk loop, a chapter with a failed chunk does not complete:
+        # export drops missing chunks silently and records the chapter as finished.
+        if all(self._jobs[i].status == JobStatus.COMPLETED for i in self._chapter_jobs[chapter_key]):
+            logger.info(f"📚 Chapter complete: {chapter_key}")
+            if self._on_chapter_complete:
+                await self._on_chapter_complete(jobs[0].fiction_id, jobs[0].book_number, jobs[0].chapter_number)
+
+    def _finish_chapter(self, jobs: list[Job], errors: dict[int, str]) -> None:
+        for job in jobs:
+            job.error = errors.get(job.chunk_index)
+            job.status = JobStatus.COMPLETED if job.error is None else JobStatus.FAILED
+            job.completed_at = datetime.utcnow()
+        for job in jobs:
+            if job.error is not None:
+                logger.error(f"❌ Failed: {job.job_id} - {job.error}")
+                self.chunk_discovery.mark_chunk_failed(
+                    job.fiction_id, job.book_number, job.chapter_number, job.chunk_index, job.error
+                )
 
     @property
     def _current_job(self) -> Optional[Job]:

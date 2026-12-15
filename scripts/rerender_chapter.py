@@ -20,7 +20,8 @@ the chapter is stamped with it. Chunk i renders with seed 999 + i.
 first, retakes the ones it truncated, babbled or failed on the same worker for
 up to AUDIOBOOK_CHATTERBOX_VLLM_RETAKE_ROUNDS freshly seeded rounds, then
 re-renders whatever is still flagged on stock Chatterbox with seed 999 + i. If
-chatterbox-vllm cannot run, the chapter renders on stock.
+chatterbox-vllm cannot run, the chapter renders on stock. A chunk stock cannot
+render either stops the run before the export.
 
   ./venv311/bin/python scripts/rerender_chapter.py 124774 7 16
   ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16 --engine chatterbox
@@ -115,6 +116,9 @@ def _synthesize_batched(chunks, chunks_dir: Path, tts, renderer: VllmBatchRender
           f"{report.retake_s:.0f}s: {report.retakes}", flush=True)
     for number, flags in enumerate(report.rounds):
         print(f"    {'batch' if number == 0 else f'round {number}'} flagged {flags}", flush=True)
+    if report.stock_failed:
+        # Export drops chunks with no audio silently, so it must not run.
+        sys.exit(f"Not exporting: no audio for chunk(s) {report.stock_failed}")
 
 
 def _rerender(fid: str, book: int, ch: int, engine: str, tts, renderer, args):

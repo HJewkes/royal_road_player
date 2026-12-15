@@ -55,6 +55,13 @@ class _Chapters:
 class _Queue:
     def __init__(self):
         self.chapters = []
+        self.started = []
+
+    async def start_processing(self, process_fn, on_chapter_complete, consumers):
+        self.started.append(("chunks", consumers))
+
+    async def start_chapter_processing(self, process_chapter, on_chapter_complete):
+        self.started.append("chapters")
 
     def add_chapter(self, fiction_id, book_number, chapter_number, chunks):
         self.chapters.append(chapter_number)
@@ -68,9 +75,10 @@ def api(tmp_path, monkeypatch):
     from src.config import Settings
     from src.discovery import ChunkDiscovery
 
-    state = SimpleNamespace(engine="xtts", texts={}, queue=_Queue(), routes=routes)
+    state = SimpleNamespace(engine="xtts", batch=True, texts={}, queue=_Queue(), routes=routes)
     monkeypatch.setattr(
-        routes, "get_settings", lambda: Settings(_env_file=None, tts_engine=state.engine)
+        routes, "get_settings",
+        lambda: Settings(_env_file=None, tts_engine=state.engine, chatterbox_batch=state.batch),
     )
     monkeypatch.setattr(routes, "get_chunk_discovery", lambda: ChunkDiscovery(books_dir=tmp_path))
     monkeypatch.setattr(routes, "get_chapter_discovery", lambda: _Chapters(state.texts))
@@ -99,14 +107,16 @@ def test_chunk_route_uses_engine_chunker(api):
     assert result.data["count"] == 1
 
 
-def test_chunk_route_stamps_chapter_with_active_engine(api):
+@pytest.mark.parametrize("batch, profile", [(True, "t1"), (False, "p4")])
+def test_chunk_route_stamps_chapter_with_active_engine(api, batch, profile):
+    """Catches `batch=` not passed: the chapter would be judged by the wrong early-stop threshold."""
     api.texts = {1: "A short line of synthetic text."}
-    api.engine = "chatterbox"
+    api.engine, api.batch = "chatterbox", batch
 
     _chunk(api)
 
     stamp = api.routes.get_chunk_discovery().read_engine_stamp("1", 1, 1)
-    assert stamp == {"engine": "chatterbox", "chunking": "chatterbox-450", "profile": "p4"}
+    assert stamp == {"engine": "chatterbox", "chunking": "chatterbox-450", "profile": profile}
 
 
 def test_generate_skips_mismatched_chapter(api):
@@ -130,3 +140,20 @@ def test_generate_queues_legacy_chapters_under_xtts(api):
 
     assert api.queue.chapters == [1]
     assert result.data["skipped_engine_mismatch"] == []
+
+
+@pytest.mark.parametrize("engine, batch, started", [
+    ("chatterbox", True, "chapters"),
+    ("chatterbox", False, ("chunks", 2)),
+    ("xtts", True, ("chunks", 2)),
+])
+def test_processor_uses_the_chapter_path_for_batched_chatterbox(api, monkeypatch, engine, batch, started):
+    """Catches always building the RenderPool, and the batch switch reaching XTTS."""
+    monkeypatch.setattr(api.routes, "_render_pool", None)
+    monkeypatch.setattr(api.routes, "_chapter_renderer", None)
+    api.engine, api.batch = engine, batch
+
+    asyncio.run(api.routes.start_processor())
+
+    assert api.queue.started == [started]
+    assert (api.routes._render_pool is None) == (started == "chapters")

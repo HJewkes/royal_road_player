@@ -13,7 +13,8 @@ mini-batch with a fresh seed each, for up to chatterbox_vllm_retake_rounds
 rounds. Whatever is still flagged after that re-renders on the stock engine
 through synthesize_verified. If the batch worker cannot run at all, the whole
 chapter renders on stock; if it dies during a retake round, the chunks that
-round did not finish go to stock.
+round did not finish go to stock. A chunk stock cannot render either is left
+with no wav and named in the report's stock_failed.
 """
 
 import json
@@ -85,7 +86,8 @@ class VllmBatchRenderer:
     The worker loads the model once and serves chapter after chapter over a pipe
     until it has sat idle for chatterbox_vllm_idle_timeout_s. CFG is process-global
     in the port, so a change to it, or to anything else the worker loads with,
-    respawns the worker. close() frees the GPU at once.
+    respawns the worker. close() frees the GPU and is final: a render it
+    interrupts on another thread fails rather than spawning a new worker.
     """
 
     def __init__(self, settings=None, profile: VllmProfile = T1, voice: Optional[ChatterboxVoice] = None):
@@ -95,6 +97,7 @@ class VllmBatchRenderer:
         self._process: Optional[subprocess.Popen] = None
         self._spawned_with: Optional[tuple] = None
         self._replies: queue.Queue = queue.Queue()
+        self._closed = False
 
     def render_chapter(
         self, chunks: list[tuple[int, str]], out_dir: Path, seeds: Optional[dict[int, int]] = None
@@ -112,6 +115,10 @@ class VllmBatchRenderer:
         return takes
 
     def close(self) -> None:
+        self._closed = True
+        self._stop_worker()
+
+    def _stop_worker(self) -> None:
         process, self._process, self._spawned_with = self._process, None, None
         if process is None or process.poll() is not None:
             return
@@ -147,20 +154,22 @@ class VllmBatchRenderer:
                 if not reused or replies:
                     raise
                 logger.warning("chatterbox-vllm worker had exited; respawning it for this chapter")
-                self.close()
+                self._stop_worker()
                 self._ensure_worker()
                 self._exchange(request, replies)
         except (OSError, _WorkerError) as exc:
-            self.close()
+            self._stop_worker()
             return f"chatterbox-vllm worker failed: {exc}"
         return None
 
     def _ensure_worker(self) -> bool:
         """Spawn a worker unless one with these settings is up; whether one was reused."""
+        if self._closed:
+            raise _WorkerError("renderer is closed")
         key = self._spawn_key()
         if self._process is not None and self._spawned_with == key:
             return True
-        self.close()
+        self._stop_worker()
         self._spawn(key)
         ready = self._read_reply(time.monotonic() + self.settings.chatterbox_vllm_timeout_s)
         if not ready.get("ready"):
@@ -256,7 +265,8 @@ class BatchReport:
 
     rounds[0] holds the takes the batch flagged and rounds[n] those still flagged
     after vLLM retake round n; retakes holds the ones that went on to stock, by
-    the reason their last vLLM take was flagged for.
+    the reason their last vLLM take was flagged for. stock_failed maps each chunk
+    stock could not render to its error; those have no wav.
     """
 
     batch_s: float = 0.0
@@ -266,6 +276,7 @@ class BatchReport:
     retake_failed: Optional[str] = None
     rounds: list[Flags] = field(default_factory=list)
     retakes: Flags = field(default_factory=_no_flags)
+    stock_failed: dict[int, str] = field(default_factory=dict)
 
     @property
     def retake_count(self) -> int:
@@ -378,11 +389,19 @@ def _retake_on_stock(report: BatchReport, texts: dict, out_dir: Path, stock_fact
         return
     logger.warning(f"Re-rendering {len(indices)} batch take(s) on stock Chatterbox: {report.retakes}")
     began = time.perf_counter()
-    stock = stock_factory()
     for index in indices:
         out = out_dir / f"{index:03d}.wav"
-        if recognizer is not None:
-            synthesize_verified(stock, texts[index], out, recognizer=recognizer, seed=seed_for(index))
-        else:
-            stock.synthesize(texts[index], out, seed=seed_for(index))
+        try:
+            _stock_take(stock_factory(), texts[index], out, recognizer, seed_for(index))
+        except Exception as exc:  # noqa: BLE001 - one chunk's failure must not lose the others
+            logger.error(f"Stock retake of chunk {index} failed; it has no audio: {exc}")
+            out.unlink(missing_ok=True)  # the flagged vLLM take would pass for a finished chunk
+            report.stock_failed[index] = str(exc) or repr(exc)
     report.retake_s = time.perf_counter() - began
+
+
+def _stock_take(stock, text: str, out: Path, recognizer, seed: int) -> None:
+    if recognizer is not None:
+        synthesize_verified(stock, text, out, recognizer=recognizer, seed=seed)
+    else:
+        stock.synthesize(text, out, seed=seed)
