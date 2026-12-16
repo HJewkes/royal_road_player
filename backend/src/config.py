@@ -34,14 +34,15 @@ class Settings(BaseSettings):
     events_log: Path = Path(__file__).parent.parent.parent / "logs" / "events.jsonl"
 
     # TTS settings
-    tts_engine: Literal["xtts", "chatterbox"] = "xtts"
+    tts_engine: Literal["xtts", "chatterbox"] = "chatterbox"
     tts_model: str = "tts_models/multilingual/multi-dataset/xtts_v2"
     voice_sample_path: str = str(Path(__file__).parent.parent.parent / "data" / "voice_samples" / "british_male_p241.wav")
     tts_language: str = "en"
 
-    # Chatterbox renders in a worker under its own venv (make setup-chatterbox);
-    # empty means it is not installed on this host. Its P4 numbers live in tts/profiles.py.
-    chatterbox_python: str = ""
+    # Chatterbox renders in a worker under its own venv (make setup-chatterbox). A host
+    # without one cannot render with it and must set tts_engine to xtts. Its P4
+    # numbers live in tts/profiles.py.
+    chatterbox_python: str = str(Path(__file__).parent.parent.parent / "venv-chatterbox" / "bin" / "python")
     # The voice: checkpoint/, s3gen_reference.wav and t3_reference.wav (tts/voice.py).
     # Kept out of git, so a worktree must point this at the main checkout's copy.
     chatterbox_voice_dir: Path = Path(__file__).parent.parent.parent / "data" / "voices" / "ft1600"
@@ -54,12 +55,12 @@ class Settings(BaseSettings):
         EqBand(frequency_hz=4000, width_octaves=1.0, gain_db=-1.6),
     ]
 
-    # Optional fast path: whole chapters rendered in batches by chatterbox-vllm
+    # The production path: whole chapters rendered in batches by chatterbox-vllm
     # (make setup-chatterbox-vllm), under its own venv and with cwd at its clone.
-    # Empty python means it is not installed; flagged takes and failures re-render
-    # on stock Chatterbox. Sampling numbers are profiles.T1.
-    chatterbox_vllm_python: str = ""
-    chatterbox_vllm_dir: str = ""
+    # Flagged takes and failures re-render on stock Chatterbox, as does every
+    # chapter when either path is missing. Sampling numbers are profiles.T1.
+    chatterbox_vllm_python: str = str(Path(__file__).parent.parent.parent / "venv-chatterbox-vllm" / "bin" / "python")
+    chatterbox_vllm_dir: str = str(Path(__file__).parent.parent.parent / "chatterbox-vllm")
     chatterbox_vllm_cfg: float = 0.5
     chatterbox_vllm_diffusion_steps: int = 10
     chatterbox_vllm_max_batch: int = 48

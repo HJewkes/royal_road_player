@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.config import Settings
 from src.discovery import ChunkDiscovery
 from src.tts.batch import BatchReport
 from src.tts.engines import chunk_seed
@@ -78,3 +79,29 @@ def test_failed_chunks_stop_the_export(monkeypatch, tmp_path, stock_failed, expo
         assert "stock worker died" in str(exit_.code)
 
     assert exported == exports
+
+
+@pytest.mark.parametrize("argv, configured, batches", [
+    ([], True, True),
+    ([], False, False),
+    (["--engine", "xtts"], True, False),
+    (["--workers", "2"], True, False),
+    (["--no-batch"], True, False),
+    (["--batch"], False, True),
+])
+def test_batch_is_the_default_for_chatterbox_only(monkeypatch, argv, configured, batches):
+    """Catches batch defaulting on for `--engine xtts`, which would exit with an error."""
+    rendered = []
+    settings = Settings(_env_file=None, tts_engine="chatterbox", chatterbox_batch=configured)
+    monkeypatch.setattr(rerender_chapter, "get_settings", lambda: settings)
+    monkeypatch.setattr(rerender_chapter, "get_tts_engine", lambda engine: object())
+    monkeypatch.setattr(rerender_chapter, "VllmBatchRenderer", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(rerender_chapter, "_rerender",
+                        lambda fid, book, ch, engine, tts, renderer, args: rendered.append((renderer, args.batch)))
+    monkeypatch.setattr("sys.argv", ["rerender_chapter.py", "f1", "8", "16", *argv])
+
+    rerender_chapter.main()
+
+    [(renderer, stamped_as_batch)] = rendered
+    assert (renderer is not None) is batches
+    assert stamped_as_batch is batches

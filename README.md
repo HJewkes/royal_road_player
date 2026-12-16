@@ -68,8 +68,16 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ```bash
 make setup-cuda   # creates venv-cu128 (Python 3.12 via uv, CUDA 12.8 torch, MCP deps)
 make check-cuda   # smoke-imports torch/TTS on CUDA, inside gpu-jobs.slice
+make setup-chatterbox       # creates venv-chatterbox (stock Chatterbox, for retakes)
+make setup-chatterbox-vllm  # creates venv-chatterbox-vllm and the chatterbox-vllm clone
 make check-voice  # verifies data/voices/ft1600 against assets/voices/ft1600.sha256
 ```
+
+### Voice
+
+The default engine is Chatterbox with the fine-tuned `ft1600` voice, rendering whole chapters through chatterbox-vllm. The voice directory, `data/voices/ft1600/`, is not in git: copy it in (`assets/voices/README.md` lists its files), then run `make check-voice`. With the venvs and voice in place, no setting is needed; autopull, `rerender_chapter.py` and `tts_cli.py` all use the defaults in `backend/src/config.py`. Restart a running backend to pick up a changed setting.
+
+A host that cannot run Chatterbox, such as the Mac, must set `AUDIOBOOK_TTS_ENGINE=xtts` in `.env`. Existing chapters keep the engine stamped on them.
 
 `scripts/venv.sh` picks the venv for the server, tests and MCP server: `$AUDIOBOOK_VENV`, else `venv-cu128`, else `venv311`.
 
@@ -86,7 +94,8 @@ chmod 600 ~/.config/audiobook/autopull.env
 Keys:
 
 - `AUTOPULL_PUBLISH` - `0` is shadow mode (render and build the feed locally, upload nothing); `1` publishes.
-- `AUDIOBOOK_MAX_CONCURRENT_CHUNKS` - parallel chunk renders.
+- `AUDIOBOOK_MAX_CONCURRENT_CHUNKS` - parallel chunk renders (not used by batched Chatterbox).
+- `AUDIOBOOK_TTS_ENGINE` - optional; `xtts` opts out of the Chatterbox voice.
 - `AUDIOBOOK_HOST` - backend bind address.
 - `AUDIOBOOK_NTFY_URL` - ntfy topic URL for phone notifications.
 - `CLAUDE_CODE_OAUTH_TOKEN` - from `claude setup-token`, for headless commentary detection.
@@ -241,7 +250,8 @@ It is registered in `.mcp.json`, so Claude Code launches it automatically throug
 other tools can reach this voice, locally or over ssh. It reads one JSON request on stdin and
 answers with RIFF bytes on stdout (`--output stdout-wav`, or a request with no `outDir`) or
 with one JSON object (`--output json`, or a request with `outDir`). Run it with the venv that
-holds the engine. See the script's docstring for voices and exit codes.
+holds the engine. Only the `xtts` voice accepts `speed`. See the script's docstring for voices
+and exit codes.
 
 `backend/tests/fixtures/speech_conformance/` is a verbatim copy of speech-vet's `conformance/`
 directory; `test_speech_conformance.py` checks `fix_pass` and `TextNormalizer` against it, so
@@ -267,6 +277,9 @@ Environment variables (in `.env`):
 
 ```env
 # TTS Settings
+AUDIOBOOK_TTS_ENGINE=chatterbox   # or xtts
+AUDIOBOOK_CHATTERBOX_VOICE_DIR=/path/to/data/voices/ft1600
+# XTTS only
 AUDIOBOOK_TTS_MODEL=tts_models/multilingual/multi-dataset/xtts_v2
 AUDIOBOOK_VOICE_SAMPLE_PATH=/path/to/voice.wav
 
