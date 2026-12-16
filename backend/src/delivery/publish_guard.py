@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
 from src.delivery.feed import prefixed
+from src.delivery.replace_manifest import Swap
 
 _MISSING_KEY_CODES = {"NoSuchKey", "404"}
 
@@ -45,6 +46,7 @@ class FeedCheck:
     dropped: list[str]
     refused_drops: list[str]
     replacements: list[Replacement]
+    swapped: list[Swap] = field(default_factory=list)
     error: str | None = None
 
     @property
@@ -93,8 +95,13 @@ def is_remote_newer(local_path: Path, remote: RemoteObject) -> bool:
 def check_feed(
     client, bucket: str, key: str, xml: str, prefix: str,
     replacements: list[Replacement], allow_drop: Collection[str],
+    swaps: Collection[Swap] = (),
 ) -> FeedCheck:
-    """Compare one newly built feed with the live copy at the same key."""
+    """Compare one newly built feed with the live copy at the same key.
+
+    A swap excuses its old GUID only where its new one joins this feed. A new GUID
+    that is already live replaces nothing, so that drop would lose an episode.
+    """
     new_guids = set(feed_guids(xml.encode("utf-8")))
     keys = {prefixed(guid, prefix) for guid in new_guids}
     own = [r for r in replacements if r.key in keys]
@@ -102,8 +109,11 @@ def check_feed(
         live = live_feed_guids(client, bucket, key)
     except LiveFeedError as exc:
         return FeedCheck(key, [], [], own, error=str(exc))
-    dropped = [guid for guid in live if guid not in new_guids]
-    return FeedCheck(key, dropped, [g for g in dropped if g not in allow_drop], own)
+    left = [guid for guid in live if guid not in new_guids]
+    joined = new_guids.difference(live)
+    swapped = [s for s in swaps if s.old_guid in left and s.new_object_key in joined]
+    dropped = [guid for guid in left if guid not in {s.old_guid for s in swapped}]
+    return FeedCheck(key, dropped, [g for g in dropped if g not in allow_drop], own, swapped)
 
 
 def _replace_verdict(replacement: Replacement) -> str:
@@ -113,7 +123,7 @@ def _replace_verdict(replacement: Replacement) -> str:
 
 
 def describe(check: FeedCheck) -> list[str]:
-    """Human-readable drop and replace lists for one feed."""
+    """Human-readable drop, swap and replace lists for one feed."""
     if check.error:
         lines = [f"{check.key}: REFUSED, cannot read the live feed: {check.error}"]
     else:
@@ -122,5 +132,6 @@ def describe(check: FeedCheck) -> list[str]:
     for guid in check.dropped:
         verdict = "REFUSED" if guid in check.refused_drops else "allowed"
         lines.append(f"  drop {guid} ({verdict})")
+    lines += [f"  swap {s.old_guid} -> {s.new_object_key}" for s in check.swapped]
     lines += [f"  replace {r.key} ({_replace_verdict(r)})" for r in check.replacements]
     return lines
