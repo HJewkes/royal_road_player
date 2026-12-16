@@ -78,6 +78,15 @@ def test_initials_beside_a_misheard_word_are_not_blamed_with_it():
     assert _words(misheard) == ["Kell"]
 
 
+@pytest.mark.parametrize("text, heard", [
+    ("the kettle boiled", "the cattle boiled"),
+    ("Marta Kell", "Marta Kill"),
+    ("they sit down", "they sat down"),
+])
+def test_word_heard_with_another_vowel_is_an_error(text, heard):
+    assert spoken_wer(text, heard)[0] > 0
+
+
 def test_wrong_number_beside_a_homophone_is_still_an_error():
     assert spoken_wer("she sold 13 red boats", "she sold 30 read boats")[0] > 0
 

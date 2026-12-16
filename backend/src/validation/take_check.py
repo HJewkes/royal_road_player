@@ -13,9 +13,11 @@ from pathlib import Path
 
 from src.config import get_settings
 from src.validation.alignment import exact_matcher
-from src.validation.defects import Token, _canon_tokens, phonetic_distance, tokenize
+from src.validation.defects import Token, _canon_tokens, tokenize
 from src.validation.phonemes import (
     chunk_word_verdicts,
+    clean_ipa,
+    g2p,
     get_phoneme_recognizer,
     load_slice,
 )
@@ -25,6 +27,8 @@ from src.validation.transcriber import WhisperTranscriber
 _DIGIT_GROUP_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 # One slipped phone in a one- or two-letter word already reads as a large distance.
 MIN_EVIDENCE_LETTERS = 3
+# espeak gives one reading of a spelling, so "read" never meets "red" without the other.
+_OTHER_READINGS: dict[str, tuple[str, ...]] = {"read": ("ɹɛd",), "lead": ("lɛd",)}
 
 
 @dataclass(frozen=True, order=True)
@@ -133,11 +137,18 @@ def _is_number(token: Token) -> bool:
 
 
 def _sounds_same(source: list[Token], spoken: list[Token]) -> bool:
-    """Whether two runs of words, joined, are homophones. Numbers never are: they match by value."""
+    """Whether two runs of words, joined, are homophones: some reading of each has the same phones.
+
+    Numbers never are: they match by value.
+    """
     if any(_is_number(t) for t in source + spoken):
         return False
     a, b = ("".join(t.norm for t in side) for side in (source, spoken))
-    return a == b or phonetic_distance(a, b) == 0.0
+    return a == b or bool(_readings(a) & _readings(b))
+
+
+def _readings(word: str) -> set[str]:
+    return {p for p in (g2p(word), *map(clean_ipa, _OTHER_READINGS.get(word, ()))) if p}
 
 
 def _largest_distance(text: str, phones: str, misheard: list[Token]) -> float:
