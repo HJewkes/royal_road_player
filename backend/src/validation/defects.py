@@ -60,7 +60,8 @@ def _scan_number(norms: list, i: int) -> tuple:
     Grammar-aware so "one thirty six" splits into [1, 36] (as in "1 36"), not 37.
     """
     if norms[i].isdigit():
-        return int(norms[i]), i + 1
+        scale = _NUM_SCALES.get(norms[i + 1]) if i + 1 < len(norms) else None
+        return (int(norms[i]) * scale, i + 2) if scale else (int(norms[i]), i + 1)
     total, group, prev, used, j = 0, 0, None, False, i
     while j < len(norms):
         w = norms[j]

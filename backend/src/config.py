@@ -80,6 +80,16 @@ class Settings(BaseSettings):
     # tts_engine is chatterbox; off sends it chunk by chunk to the worker pool.
     chatterbox_batch: bool = True
 
+    # After a batched chapter renders, Whisper transcribes every take. One is
+    # misheard when its word error rate reaches the first cut and a misheard word's
+    # phone distance reaches the second (validation/take_check.py); misheard takes
+    # are retaken for at most this many rounds.
+    chatterbox_check: bool = True
+    chatterbox_check_model: str = "openai/whisper-large-v3-turbo"
+    chatterbox_check_wer: float = 0.10
+    chatterbox_check_phone_distance: float = 0.40
+    chatterbox_check_rounds: int = 3
+
     # Self-healing synthesis: after each chunk, a vocab-free phoneme model checks for
     # a hallucinated outburst (phantom audio with no matching text) and re-rolls the
     # stochastic take until clean. Adds a phoneme pass per chunk (+~1s) and re-rolls

@@ -111,6 +111,12 @@ def test_scan_number_parses_multiword_cardinals():
     assert _scan_number(["house"], 0) == (None, 0)
 
 
+def test_digits_before_a_scale_word_multiply_as_the_word_form_does():
+    assert _scan_number(["3", "million"], 0) == _scan_number(["three", "million"], 0) == (3_000_000, 2)
+    assert _scan_number(["40", "thousand", "people"], 0) == (40_000, 2)
+    assert _scan_number(["3", "people"], 0) == (3, 1)
+
+
 def test_multiword_number_not_flagged_when_spoken_correctly():
     """Source '250' heard as 'two hundred fifty' (or vice-versa) is not a defect."""
     expected = "he owed 250 gold"
