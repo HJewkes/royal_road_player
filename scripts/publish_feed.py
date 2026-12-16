@@ -8,10 +8,17 @@ built feeds to the R2 bucket — the always-on host the phone's podcast app pull
 from. Safe to run on every export: uploads are incremental (an mp3 whose bytes
 already match the stored object is skipped) and feeds are small.
 
+Refuses the whole run (exit 1, nothing uploaded) when any feed would drop a live
+episode, when a local mp3 would replace a newer stored one, or when the live state
+can't be read. Intended exceptions must be named, exactly as the refusal prints them.
+
 Usage:
   publish_feed.py            # build locally; upload if configured
   publish_feed.py --no-upload  # build locally only
-  publish_feed.py --dry-run    # list what would upload against R2; upload nothing
+  publish_feed.py --dry-run    # list drops, replacements and uploads; upload
+                               # nothing (exit 1 if a real run would be refused)
+  publish_feed.py --allow-drop GUID[,GUID...]   # these may leave a feed
+  publish_feed.py --allow-replace KEY[,KEY...]  # an older local mp3 may overwrite these
 """
 import argparse
 import hashlib
@@ -30,6 +37,14 @@ from src.delivery.feed import (  # noqa: E402
     feed_key_for,
     prefixed,
     slugify,
+)
+from src.delivery.publish_guard import (  # noqa: E402
+    FeedCheck,
+    RemoteObject,
+    Replacement,
+    check_feed,
+    describe,
+    is_remote_newer,
 )
 
 
@@ -95,9 +110,9 @@ def _r2_client(settings):
     )
 
 
-def _remote_objects(client, bucket: str) -> dict[str, tuple[int, str]]:
-    """Map every stored key to its (size, etag) so changed files can be spotted."""
-    objects: dict[str, tuple[int, str]] = {}
+def _remote_objects(client, bucket: str) -> dict[str, RemoteObject]:
+    """Map every stored key to its metadata so changed files can be spotted."""
+    objects: dict[str, RemoteObject] = {}
     token = None
     while True:
         kw = {"Bucket": bucket}
@@ -105,7 +120,9 @@ def _remote_objects(client, bucket: str) -> dict[str, tuple[int, str]]:
             kw["ContinuationToken"] = token
         resp = client.list_objects_v2(**kw)
         for o in resp.get("Contents", []):
-            objects[o["Key"]] = (o.get("Size", -1), str(o.get("ETag", "")).strip('"'))
+            objects[o["Key"]] = RemoteObject(
+                o.get("Size", -1), str(o.get("ETag", "")).strip('"'), o.get("LastModified")
+            )
         if not resp.get("IsTruncated"):
             break
         token = resp.get("NextContinuationToken")
@@ -120,7 +137,7 @@ def _file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _needs_upload(local_path: Path, remote: tuple[int, str] | None) -> bool:
+def _needs_upload(local_path: Path, remote: RemoteObject | None) -> bool:
     """True when the local mp3 differs from what the bucket already holds.
 
     A re-exported chapter keeps its object key, so key presence alone can't
@@ -131,7 +148,7 @@ def _needs_upload(local_path: Path, remote: tuple[int, str] | None) -> bool:
     """
     if remote is None:
         return True
-    size, etag = remote
+    size, etag, _modified = remote
     if size != local_path.stat().st_size:
         return True
     if not etag or "-" in etag:
@@ -159,7 +176,7 @@ def find_key_collisions(episodes_by_slug: dict) -> dict[str, list[Path]]:
 def _warn_on_key_collisions(episodes_by_slug: dict) -> None:
     for key, paths in sorted(find_key_collisions(episodes_by_slug).items()):
         print(f"WARNING: {len(paths)} local files map to {key} — they will "
-              f"re-upload on every run until one is removed:", file=sys.stderr)
+              f"re-upload or be refused on every run until one is removed:", file=sys.stderr)
         for p in sorted(paths):
             print(f"    {p.name}", file=sys.stderr)
 
@@ -174,6 +191,24 @@ def _pending_mp3s(all_episodes: dict, existing: dict, prefix: str) -> list[tuple
             if _needs_upload(ep.path, remote):
                 pending.append((key, ep.path, remote is not None))
     return pending
+
+
+def _replacements(pending: list, existing: dict, allow_replace: list[str]) -> list[Replacement]:
+    return [
+        Replacement(key, is_remote_newer(path, existing[key]), key in allow_replace)
+        for key, path, replaces in pending if replaces
+    ]
+
+
+def _report_checks(checks: list[FeedCheck], refused: bool, dry_run: bool) -> None:
+    out = sys.stdout if dry_run else sys.stderr
+    if dry_run or refused:
+        for check in checks:
+            print("\n".join(describe(check)), file=out)
+    if refused:
+        verdict = "Dry run — a real run would be REFUSED" if dry_run else "Publish REFUSED"
+        print(f"{verdict}; nothing uploaded. If every refused drop or replacement is "
+              "intended, name it with --allow-drop / --allow-replace.", file=out)
 
 
 def _print_dry_run(pending: list, feed_keys: list[str]) -> None:
@@ -214,6 +249,10 @@ def _upload(client, bucket: str, pending: list, feeds: dict[str, str], prefix: s
           f"{len(feeds)} feed(s).")
 
 
+def _comma_list(value: str) -> list[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -221,7 +260,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--no-upload", action="store_true",
                         help="build locally only")
     parser.add_argument("--dry-run", action="store_true",
-                        help="list what would upload against R2; upload nothing")
+                        help="list drops, replacements and uploads; upload nothing")
+    parser.add_argument("--allow-drop", action="extend", type=_comma_list, default=[],
+                        metavar="GUID[,GUID...]",
+                        help="live GUIDs that may leave a feed (repeatable)")
+    parser.add_argument("--allow-replace", action="extend", type=_comma_list, default=[],
+                        metavar="KEY[,KEY...]",
+                        help="object keys an older local mp3 may overwrite (repeatable)")
     return parser.parse_args(argv)
 
 
@@ -232,6 +277,42 @@ def _skip_reason(settings, no_upload: bool) -> str:
     if not _upload_configured(settings):
         reasons.append("delivery is not configured")
     return " and ".join(reasons)
+
+
+def _check_feeds(client, args, bucket: str, feeds: dict[str, str], prefix: str,
+                 replacements: list[Replacement]) -> list[FeedCheck]:
+    return [
+        check_feed(client, bucket, prefixed(feed_key_for(slug), prefix), xml, prefix,
+                   replacements, args.allow_drop)
+        for slug, xml in feeds.items()
+    ]
+
+
+def _publish(settings, args: argparse.Namespace, feeds: dict[str, str], prefix: str) -> int:
+    """Check everything against R2, then upload all of it or none of it."""
+    bucket = settings.r2_bucket
+    try:
+        client = _r2_client(settings)
+        existing = _remote_objects(client, bucket)
+    except Exception as exc:  # missing boto3, bad creds, network
+        print(f"Publish REFUSED — R2 client/list failed: {exc}", file=sys.stderr)
+        return 1
+
+    all_episodes = discover_episodes(settings.exports_dir)
+    _warn_on_key_collisions(all_episodes)
+    pending = _pending_mp3s(all_episodes, existing, prefix)
+    replacements = _replacements(pending, existing, args.allow_replace)
+    checks = _check_feeds(client, args, bucket, feeds, prefix, replacements)
+    refused = any(item.refused for item in [*checks, *replacements])
+    _report_checks(checks, refused, args.dry_run)
+    if refused:
+        return 1
+    if args.dry_run:
+        _print_dry_run(pending, [check.key for check in checks])
+        return 0
+
+    _upload(client, bucket, pending, feeds, prefix)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -260,22 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                   "built feeds locally only.")
         return 0
 
-    try:
-        client = _r2_client(settings)
-        existing = _remote_objects(client, settings.r2_bucket)
-    except Exception as exc:  # missing boto3, bad creds, network
-        print(f"Upload skipped — R2 client/list failed: {exc}", file=sys.stderr)
-        return 0
-
-    all_episodes = discover_episodes(settings.exports_dir)
-    _warn_on_key_collisions(all_episodes)
-    pending = _pending_mp3s(all_episodes, existing, prefix)
-    if dry_run:
-        _print_dry_run(pending, [prefixed(feed_key_for(slug), prefix) for slug in feeds])
-        return 0
-
-    _upload(client, settings.r2_bucket, pending, feeds, prefix)
-    return 0
+    return _publish(settings, args, feeds, prefix)
 
 
 if __name__ == "__main__":

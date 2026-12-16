@@ -7,9 +7,14 @@ network — a fake client stands in for R2.
 """
 import hashlib
 import importlib.util
+import io
+from datetime import datetime, timezone
 from pathlib import Path
 
+from botocore.exceptions import ClientError
+
 from src.config import Settings
+from src.delivery.publish_guard import RemoteObject
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "publish_feed.py"
 _spec = importlib.util.spec_from_file_location("publish_feed", _SCRIPT)
@@ -19,6 +24,8 @@ _spec.loader.exec_module(publish_feed)
 
 class FakeR2:
     """Minimal stand-in for the boto3 S3 client, paginating like R2 does."""
+
+    modified = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
     def __init__(self, objects: dict[str, bytes], page_size: int = 1000):
         self.stored = dict(objects)
@@ -31,7 +38,13 @@ class FakeR2:
             "Key": key,
             "Size": len(body),
             "ETag": f'"{hashlib.md5(body).hexdigest()}"',
+            "LastModified": self.modified,
         }
+
+    def get_object(self, Bucket, Key):  # noqa: N803 — boto3 casing
+        if Key not in self.stored:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": io.BytesIO(self.stored[Key])}
 
     def list_objects_v2(self, **kw):
         keys = sorted(self.stored)
@@ -55,8 +68,8 @@ def _mp3(tmp_path: Path, body: bytes) -> Path:
     return path
 
 
-def _remote(body: bytes) -> tuple[int, str]:
-    return len(body), hashlib.md5(body).hexdigest()
+def _remote(body: bytes) -> RemoteObject:
+    return RemoteObject(len(body), hashlib.md5(body).hexdigest())
 
 
 def test_unchanged_file_is_not_uploaded(tmp_path):
@@ -81,7 +94,7 @@ def test_different_size_is_uploaded(tmp_path):
 
 def test_multipart_etag_falls_back_to_size(tmp_path):
     body = b"a multipart upload"
-    remote = (len(body), "d41d8cd98f00b204e9800998ecf8427e-3")
+    remote = RemoteObject(len(body), "d41d8cd98f00b204e9800998ecf8427e-3")
     assert publish_feed._needs_upload(_mp3(tmp_path, body), remote) is False
 
 
