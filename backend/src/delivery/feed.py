@@ -17,9 +17,11 @@ from email.utils import format_datetime
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
-# exports/<Series Title> - Book <n>/... - Chapter <c>.mp3
+# exports/<Series Title> - Book <n>/... - Chapter <c>[ r<revision>].mp3
 _BOOK_DIR_RE = re.compile(r"^(?P<series>.+?)\s*-\s*Book\s+(?P<book>\d+)\s*$", re.IGNORECASE)
-_CHAPTER_FILE_RE = re.compile(r"Chapter\s+(?P<chapter>\d+)\.mp3$", re.IGNORECASE)
+_CHAPTER_FILE_RE = re.compile(
+    r"Chapter\s+(?P<chapter>\d+)(?:\s+r(?P<revision>[2-9]|[1-9]\d+))?\.mp3$", re.IGNORECASE
+)
 
 
 def slugify(name: str) -> str:
@@ -27,9 +29,14 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "series"
 
 
-def object_key_for(series_slug: str, book: int, chapter: int) -> str:
-    """Stable R2 object key for a chapter mp3. Used by both feed and uploader."""
-    return f"{series_slug}/book-{book:02d}/chapter-{chapter:03d}.mp3"
+def object_key_for(series_slug: str, book: int, chapter: int, revision: int = 1) -> str:
+    """Stable R2 object key for a chapter mp3. Used by both feed and uploader.
+
+    The first render carries no suffix; a re-render published as a new episode
+    (revision 2 onwards) gets its own key, leaving the earlier object in place.
+    """
+    suffix = f"-r{revision}" if revision > 1 else ""
+    return f"{series_slug}/book-{book:02d}/chapter-{chapter:03d}{suffix}.mp3"
 
 
 def feed_key_for(series_slug: str) -> str:
@@ -52,10 +59,11 @@ class Episode:
     path: Path
     size: int
     mtime: float
+    revision: int = 1
 
     @property
     def object_key(self) -> str:
-        return object_key_for(self.series_slug, self.book, self.chapter)
+        return object_key_for(self.series_slug, self.book, self.chapter, self.revision)
 
     @property
     def version(self) -> str:
@@ -92,8 +100,42 @@ class Episode:
         return self.object_key
 
 
+def _latest_revisions(episodes: list[Episode]) -> list[Episode]:
+    """Drop files superseded by a higher revision of the same chapter.
+
+    Files sharing the highest revision are all kept, so the publisher can still
+    warn that they collide on one object key.
+    """
+    latest: dict[tuple[int, int], int] = {}
+    for ep in episodes:
+        chapter = (ep.book, ep.chapter)
+        latest[chapter] = max(ep.revision, latest.get(chapter, 1))
+    return [ep for ep in episodes if ep.revision == latest[(ep.book, ep.chapter)]]
+
+
+def _episode_for(mp3: Path, series: str, book: int) -> Episode | None:
+    """The episode an exported file holds, or None when it isn't a chapter."""
+    match = _CHAPTER_FILE_RE.search(mp3.name)
+    if not match:
+        return None
+    st = mp3.stat()
+    return Episode(
+        series=series,
+        series_slug=slugify(series),
+        book=book,
+        chapter=int(match.group("chapter")),
+        path=mp3,
+        size=st.st_size,
+        mtime=st.st_mtime,
+        revision=int(match.group("revision") or 1),
+    )
+
+
 def discover_episodes(exports_dir: Path) -> dict[str, list[Episode]]:
-    """Group all exported chapter mp3s by series slug, each sorted by (book, chapter)."""
+    """Group exported chapter mp3s by series slug, each sorted by (book, chapter).
+
+    Only the highest revision of a chapter is an episode.
+    """
     series: dict[str, list[Episode]] = {}
     if not exports_dir.is_dir():
         return series
@@ -106,25 +148,15 @@ def discover_episodes(exports_dir: Path) -> dict[str, list[Episode]]:
             continue
         name = m.group("series").strip()
         book = int(m.group("book"))
-        slug = slugify(name)
         for mp3 in book_dir.glob("*.mp3"):
-            cm = _CHAPTER_FILE_RE.search(mp3.name)
-            if not cm:
-                continue
-            st = mp3.stat()
-            series.setdefault(slug, []).append(Episode(
-                series=name,
-                series_slug=slug,
-                book=book,
-                chapter=int(cm.group("chapter")),
-                path=mp3,
-                size=st.st_size,
-                mtime=st.st_mtime,
-            ))
+            episode = _episode_for(mp3, name, book)
+            if episode:
+                series.setdefault(episode.series_slug, []).append(episode)
 
-    for eps in series.values():
-        eps.sort(key=lambda e: (e.book, e.chapter))
-    return series
+    return {
+        slug: sorted(_latest_revisions(eps), key=lambda e: (e.book, e.chapter))
+        for slug, eps in series.items()
+    }
 
 
 def _monotonic_dates(episodes: list[Episode]) -> list[datetime]:

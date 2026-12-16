@@ -19,6 +19,13 @@ Usage:
                                # nothing (exit 1 if a real run would be refused)
   publish_feed.py --allow-drop GUID[,GUID...]   # these may leave a feed
   publish_feed.py --allow-replace KEY[,KEY...]  # an older local mp3 may overwrite these
+  publish_feed.py --replace MANIFEST.json       # re-renders that take over a live episode
+
+A re-render exported as "... - Chapter N r2.mp3" is published at chapter-NNN-r2.mp3
+under a new GUID, in place of "... - Chapter N.mp3". The manifest lists each one as
+{"series", "book", "chapter", "old_guid", "new_object_key"}; old_guid and
+new_object_key are written as in the feed's <guid>, without the delivery prefix.
+The old object stays in the bucket: this script never deletes anything.
 """
 import argparse
 import hashlib
@@ -45,6 +52,12 @@ from src.delivery.publish_guard import (  # noqa: E402
     check_feed,
     describe,
     is_remote_newer,
+)
+from src.delivery.replace_manifest import (  # noqa: E402
+    ManifestError,
+    Swap,
+    load_manifest,
+    missing_swaps,
 )
 
 
@@ -208,7 +221,14 @@ def _report_checks(checks: list[FeedCheck], refused: bool, dry_run: bool) -> Non
     if refused:
         verdict = "Dry run — a real run would be REFUSED" if dry_run else "Publish REFUSED"
         print(f"{verdict}; nothing uploaded. If every refused drop or replacement is "
-              "intended, name it with --allow-drop / --allow-replace.", file=out)
+              "intended, name it with --allow-drop / --allow-replace / --replace.", file=out)
+
+
+def _report_missing_swaps(missing: list[Swap], dry_run: bool) -> None:
+    out = sys.stdout if dry_run else sys.stderr
+    for swap in missing:
+        print(f"REFUSED, --replace names {swap.old_guid} -> {swap.new_object_key}, but no export "
+              f"of {swap.series} book {swap.book} chapter {swap.chapter} has that key", file=out)
 
 
 def _print_dry_run(pending: list, feed_keys: list[str]) -> None:
@@ -253,6 +273,13 @@ def _comma_list(value: str) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
 
 
+def _manifest(value: str) -> list[Swap]:
+    try:
+        return load_manifest(Path(value))
+    except ManifestError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -267,6 +294,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--allow-replace", action="extend", type=_comma_list, default=[],
                         metavar="KEY[,KEY...]",
                         help="object keys an older local mp3 may overwrite (repeatable)")
+    parser.add_argument("--replace", type=_manifest, default=[], metavar="MANIFEST.json",
+                        help="live GUIDs that re-rendered chapters replace under a new key")
     return parser.parse_args(argv)
 
 
@@ -283,7 +312,7 @@ def _check_feeds(client, args, bucket: str, feeds: dict[str, str], prefix: str,
                  replacements: list[Replacement]) -> list[FeedCheck]:
     return [
         check_feed(client, bucket, prefixed(feed_key_for(slug), prefix), xml, prefix,
-                   replacements, args.allow_drop)
+                   replacements, args.allow_drop, args.replace)
         for slug, xml in feeds.items()
     ]
 
@@ -303,7 +332,9 @@ def _publish(settings, args: argparse.Namespace, feeds: dict[str, str], prefix: 
     pending = _pending_mp3s(all_episodes, existing, prefix)
     replacements = _replacements(pending, existing, args.allow_replace)
     checks = _check_feeds(client, args, bucket, feeds, prefix, replacements)
-    refused = any(item.refused for item in [*checks, *replacements])
+    missing = missing_swaps(args.replace, [ep for eps in all_episodes.values() for ep in eps])
+    refused = bool(missing) or any(item.refused for item in [*checks, *replacements])
+    _report_missing_swaps(missing, args.dry_run)
     _report_checks(checks, refused, args.dry_run)
     if refused:
         return 1
