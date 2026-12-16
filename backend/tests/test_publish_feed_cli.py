@@ -4,6 +4,7 @@ Regression for A-60: flags were read off sys.argv by hand, so --help (or any
 typo) fell through to a real upload. Every test mocks the R2 boundary.
 """
 import importlib.util
+import io
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -29,6 +30,7 @@ def publish_feed(monkeypatch, tmp_path):
     module._upload_configured = MagicMock(return_value=True)
     module._build_feeds = MagicMock(return_value={"book": "<rss/>"})
     module._r2_client = MagicMock(name="r2_client")
+    module._r2_client.return_value.get_object.return_value = {"Body": io.BytesIO(b"<rss/>")}
     module._remote_objects = MagicMock(return_value={})
     module.discover_episodes = MagicMock(return_value={})
     module._upload = MagicMock(name="upload")
