@@ -5,7 +5,7 @@ Re-runs normalize -> chunk -> synthesize -> export for a single chapter, reusing
 the exact production components (TableConverter + StatBlockConverter +
 TextNormalizer, TextChunker, the TTS engine, AudioExporter). Used to regenerate a
 chapter after a normalization/chunking change without standing up the API+worker.
-Several chapters in one run share the engine and, with --batch, one warm
+Several chapters in one run share the engine and, when batching, one warm
 chatterbox-vllm worker, so only the first pays its startup.
 
 It clears the chapter's stale chunk audio and audio.wav first so every new chunk
@@ -16,17 +16,18 @@ episode.
 `--engine` (default: the configured engine) picks the engine and its chunker, and
 the chapter is stamped with it. Chunk i renders with seed 999 + i.
 
-`--batch` (Chatterbox only) renders the whole chapter through chatterbox-vllm
-first, retakes the ones it truncated, babbled or failed on the same worker for
+Chatterbox batches by default (AUDIOBOOK_CHATTERBOX_BATCH, `--batch/--no-batch`);
+`--workers` above 1 turns that default off. A batch renders the whole chapter
+through chatterbox-vllm first, retakes the ones it truncated, babbled or failed on the same worker for
 up to AUDIOBOOK_CHATTERBOX_VLLM_RETAKE_ROUNDS freshly seeded rounds, then
 re-renders whatever is still flagged on stock Chatterbox with seed 999 + i. If
 chatterbox-vllm cannot run, the chapter renders on stock. A chunk stock cannot
 render either stops the run before the export.
 
-  ./venv311/bin/python scripts/rerender_chapter.py 124774 7 16
-  ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16 --engine chatterbox
-  ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16 --engine chatterbox --batch
-  ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16 17 18 --engine chatterbox --batch
+  ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16
+  ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16 17 18
+  ./venv-cu128/bin/python scripts/rerender_chapter.py 124774 7 16 --no-batch
+  ./venv311/bin/python scripts/rerender_chapter.py 124774 7 16 --engine xtts
 """
 import argparse
 import sys
@@ -164,6 +165,13 @@ def _rerender(fid: str, book: int, ch: int, engine: str, tts, renderer, args):
     print(f"Total synth time: {time.time() - t0:.0f}s for {n} chunks")
 
 
+def _use_batch(requested: bool | None, engine: str, workers: int) -> bool:
+    """Whether to render through chatterbox-vllm; `requested` is None without a flag."""
+    if requested is not None:
+        return requested
+    return engine == "chatterbox" and workers <= 1 and get_settings().chatterbox_batch
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("fiction_id")
@@ -176,10 +184,12 @@ def main():
                     help="TTS engine (default: AUDIOBOOK_TTS_ENGINE)")
     ap.add_argument("--workers", type=int, default=1,
                     help="render through a RenderPool of this many workers (default: 1, inline)")
-    ap.add_argument("--batch", action="store_true",
-                    help="render through chatterbox-vllm, retaking flagged chunks on stock (chatterbox only)")
+    ap.add_argument("--batch", action=argparse.BooleanOptionalAction, default=None,
+                    help="render through chatterbox-vllm, retaking flagged chunks on stock "
+                         "(chatterbox only; default: AUDIOBOOK_CHATTERBOX_BATCH, off with --workers above 1)")
     args = ap.parse_args()
     engine = args.engine or get_settings().tts_engine
+    args.batch = _use_batch(args.batch, engine, args.workers)
     if args.batch and engine != "chatterbox":
         sys.exit("--batch renders Chatterbox only; pass --engine chatterbox")
     # Build the engine before anything is cleared, so a host that cannot run it

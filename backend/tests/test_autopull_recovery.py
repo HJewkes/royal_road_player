@@ -6,10 +6,13 @@ pipeline calls stubbed out — no backend, no TTS, no network. What matters is
 which stage a resumed chapter re-enters at, and that a chapter with missing chunk
 audio is never exported, on the first run or a later one.
 """
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from src.tts import engine_stamp
 
 _AUTOPULL = Path(__file__).resolve().parents[2] / "scripts" / "autopull.sh"
 
@@ -132,6 +135,47 @@ def test_first_run_exports_a_complete_chapter(tmp_path):
 
 def test_nothing_interrupted_does_nothing(tmp_path):
     assert _run(tmp_path, "", texts=12, wavs=12) == []
+
+
+_TAILS_HARNESS = """
+set -uo pipefail
+source "$AUTOPULL"
+PROJECT_DIR="$TMP"
+FICTION_ID=1
+LOG_FILE="$TMP/log"
+fake_python() { echo "$(basename "$1") ${*:2}" >> "$TMP/calls"; }
+PYTHON=fake_python
+repair_tails 8 10
+"""
+
+
+def _run_tails(tmp_path: Path, stamp: dict | None) -> list[str]:
+    chunks = tmp_path / "data/books/1/book_8/chapters/chapter_10/chunks"
+    chunks.mkdir(parents=True)
+    if stamp:
+        (chunks / "engine.json").write_text(json.dumps(stamp, indent=2))
+    result = subprocess.run(
+        ["bash", "-c", _TAILS_HARNESS],
+        env={"PATH": "/usr/bin:/bin", "TMP": str(tmp_path), "AUTOPULL": str(_AUTOPULL)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = tmp_path / "calls"
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+def test_tail_repair_skips_a_chatterbox_chapter(tmp_path):
+    """Catches the check removed: up to 30 chunks would be re-rendered in a different style."""
+    assert _run_tails(tmp_path, engine_stamp("chatterbox", batch=True)) == []
+
+
+@pytest.mark.parametrize("stamp", [engine_stamp("xtts"), None], ids=["stamped", "legacy"])
+def test_tail_repair_runs_on_an_xtts_chapter(tmp_path, stamp):
+    """Catches the check inverted."""
+    assert _run_tails(tmp_path, stamp) == [
+        "fix_pass.py --tails --apply --fiction-id 1 --book 8 --chapter 10 --limit 30"
+    ]
 
 
 _DETECT_HARNESS = """

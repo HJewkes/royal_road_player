@@ -301,10 +301,24 @@ publish_chapter() {
 # holds a SECOND copy of the model alongside the backend's: measured 4.94 GB for
 # fix_pass against 36 GB of RAM here, which is comfortable. Re-check that before
 # running this on a smaller box. Set TAIL_REPAIR_LIMIT=0 to disable.
+#
+# XTTS chapters only: fix_pass would re-render a Chatterbox chapter's chunks on
+# stock Chatterbox, whose cfg and tempo differ from the batch path's.
 TAIL_REPAIR_LIMIT="${TAIL_REPAIR_LIMIT:-30}"
+
+# A chapter with no stamp predates them and is XTTS.
+is_chatterbox_chapter() {
+  local stamp="$PROJECT_DIR/data/books/$FICTION_ID/book_$1/chapters/chapter_$2/chunks/engine.json"
+  grep -qE '"engine"[[:space:]]*:[[:space:]]*"chatterbox"' "$stamp" 2>/dev/null
+}
+
 repair_tails() {
   local book=$1 ch=$2
   if [ "$TAIL_REPAIR_LIMIT" -le 0 ]; then
+    return 0
+  fi
+  if is_chatterbox_chapter "$book" "$ch"; then
+    log "Skipping tail repair for book $book chapter $ch (Chatterbox)"
     return 0
   fi
   log "Repairing tail artifacts (cap $TAIL_REPAIR_LIMIT) for book $book chapter ${ch}…"

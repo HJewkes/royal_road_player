@@ -12,6 +12,7 @@ Without --output the request decides: commandTts sends outDir only in json mode
 and passes no flag of its own, so a profile needs no extra argv.
 
 The voice "narrator" is the engine in settings; "xtts" and "chatterbox" name one.
+Only XTTS can change speed, so a speed other than 1 on Chatterbox is refused.
 Exit 0 on success, 69 when the engine cannot run on this host, 2 for a request
 this voice cannot honour, 1 for a failed render.
 
@@ -67,12 +68,14 @@ def parse_request(raw: bytes) -> dict:
 
 def render(request: dict, path: Path) -> None:
     """Render the request to `path`, spelling initialisms as a chapter's text is."""
-    voice = request["voice"]
-    tts = get_tts_engine(None if voice == DEFAULT_VOICE else voice)
-    text = TextNormalizer().normalize_acronyms(request["text"])
+    voice, settings = request["voice"], get_settings()
+    engine = settings.tts_engine if voice == DEFAULT_VOICE else voice
     speed = request.get("speed", 1)
+    if speed != 1 and engine == "chatterbox":
+        raise BadRequest(f"speed {speed!r} is not supported by chatterbox; use voice xtts")
+    tts = get_tts_engine(engine)
+    text = TextNormalizer().normalize_acronyms(request["text"])
     params = {} if speed == 1 else {"speed": speed}
-    settings = get_settings()
     if settings.verify_synthesis:
         synthesize_verified(tts, text, path, retries=settings.verify_max_retries, **params)
     else:

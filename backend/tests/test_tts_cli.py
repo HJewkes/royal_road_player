@@ -135,9 +135,20 @@ def test_text_is_read_as_utf8_without_a_locale(cli):
 
 
 def test_speed_reaches_the_engine(cli):
-    cli.run(request(speed=1.1))
+    cli.run(request(voice="xtts", speed=1.1))
 
     assert cli.engine_calls()[0]["params"] == {"speed": 1.1}
+
+
+@pytest.mark.parametrize("voice", ["narrator", "chatterbox"])
+def test_speed_on_chatterbox_is_a_bad_request(cli, voice):
+    """Catches the guard removed: the engine would fail the render with a TypeError and exit 1."""
+    result = cli.run(request(voice=voice, speed=1.1))
+
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert b"speed 1.1 is not supported by chatterbox" in result.stderr
+    assert not cli.log.exists()
 
 
 @pytest.mark.parametrize("overrides", [{}, {"speed": 1}], ids=["absent", "one"])
@@ -147,7 +158,7 @@ def test_default_speed_is_not_sent_to_an_engine_with_no_speed_control(cli, overr
     assert cli.engine_calls()[0]["params"] == {}
 
 
-@pytest.mark.parametrize("voice, engine", [("narrator", None), ("xtts", "xtts"), ("chatterbox", "chatterbox")])
+@pytest.mark.parametrize("voice, engine", [("narrator", "chatterbox"), ("xtts", "xtts"), ("chatterbox", "chatterbox")])
 def test_voice_selects_the_engine(cli, voice, engine):
     cli.run(request(voice=voice))
 

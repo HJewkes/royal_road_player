@@ -101,12 +101,13 @@ def test_missing_stamp_reads_as_legacy_xtts(discovery, monkeypatch):
     assert discovery.read_engine_stamp("1", 1, 1) == {"engine": "xtts", "chunking": "xtts-250"}
 
 
-def test_engine_defaults_to_xtts(monkeypatch):
+def test_engine_defaults_to_chatterbox(monkeypatch):
+    """Catches the default reverted: production would silently go back to the XTTS voice."""
     from src.config import Settings
 
     monkeypatch.delenv("AUDIOBOOK_TTS_ENGINE", raising=False)
 
-    assert Settings(_env_file=None).tts_engine == "xtts"
+    assert Settings(_env_file=None).tts_engine == "chatterbox"
 
 
 def _chatterbox_settings(monkeypatch, **overrides):
